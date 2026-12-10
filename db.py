@@ -1,0 +1,130 @@
+"""Пользователи бота: зашифрованный токен Canvas, настройки, увиденные оценки, лимит ИИ (SQLite)."""
+
+import json
+import os
+import sqlite3
+import threading
+from pathlib import Path
+
+from cryptography.fernet import Fernet, InvalidToken
+
+DATA = Path(os.environ.get("DATA_DIR", "data"))
+DB_PATH = DATA / "bot.db"
+_lock = threading.Lock()
+_conn: sqlite3.Connection | None = None
+
+
+def _fernet() -> Fernet:
+    key = os.environ.get("SECRET_KEY", "").strip()
+    if not key:
+        raise SystemExit("Не задан SECRET_KEY в .env. Сгенерировать: "
+                         "python3 -c \"import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())\"")
+    return Fernet(key.encode())
+
+
+FERNET: Fernet | None = None
+
+
+def init() -> None:
+    global _conn, FERNET
+    FERNET = _fernet()
+    DATA.mkdir(parents=True, exist_ok=True)
+    _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    _conn.row_factory = sqlite3.Row
+    _conn.executescript("""
+    CREATE TABLE IF NOT EXISTS users (
+        tg_id INTEGER PRIMARY KEY,
+        tg_name TEXT,
+        canvas_token TEXT,          -- зашифровано Fernet(SECRET_KEY)
+        canvas_name TEXT,
+        token_ok INTEGER DEFAULT 1,
+        morning TEXT DEFAULT '08:00',  -- '' = выключено
+        notify_grades INTEGER DEFAULT 1,
+        credits TEXT DEFAULT '{}',
+        seen_grades TEXT DEFAULT '{}',
+        grades_initialized INTEGER DEFAULT 0,
+        ai_day TEXT,
+        ai_count INTEGER DEFAULT 0,
+        ai_total INTEGER DEFAULT 0,
+        blocked INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """)
+    _conn.commit()
+
+
+def _exec(sql: str, args=()) -> None:
+    with _lock:
+        _conn.execute(sql, args)
+        _conn.commit()
+
+
+def get(tg_id: int) -> dict | None:
+    with _lock:
+        row = _conn.execute("SELECT * FROM users WHERE tg_id=?", (tg_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def ensure(tg_id: int, tg_name: str) -> dict:
+    _exec("INSERT INTO users(tg_id, tg_name) VALUES(?, ?) ON CONFLICT(tg_id) DO UPDATE SET tg_name=excluded.tg_name",
+          (tg_id, tg_name))
+    return get(tg_id)
+
+
+def all_connected() -> list[dict]:
+    with _lock:
+        rows = _conn.execute("SELECT * FROM users WHERE canvas_token IS NOT NULL AND token_ok=1 AND blocked=0").fetchall()
+    return [dict(r) for r in rows]
+
+
+def all_users() -> list[dict]:
+    with _lock:
+        rows = _conn.execute("SELECT * FROM users ORDER BY created_at").fetchall()
+    return [dict(r) for r in rows]
+
+
+def token(user: dict) -> str | None:
+    if not user or not user.get("canvas_token"):
+        return None
+    try:
+        return FERNET.decrypt(user["canvas_token"].encode()).decode()
+    except InvalidToken:
+        return None
+
+
+def set_token(tg_id: int, tok: str, canvas_name: str) -> None:
+    enc = FERNET.encrypt(tok.encode()).decode()
+    _exec("UPDATE users SET canvas_token=?, canvas_name=?, token_ok=1, seen_grades='{}', grades_initialized=0 "
+          "WHERE tg_id=?", (enc, canvas_name, tg_id))
+
+
+def forget(tg_id: int) -> None:
+    """Удалить всё о пользователе, кроме записи о блокировке и счётчика ИИ."""
+    _exec("UPDATE users SET canvas_token=NULL, canvas_name=NULL, credits='{}', seen_grades='{}', "
+          "grades_initialized=0 WHERE tg_id=?", (tg_id,))
+
+
+def set_field(tg_id: int, field: str, value) -> None:
+    assert field in {"token_ok", "morning", "notify_grades", "blocked", "grades_initialized"}
+    _exec(f"UPDATE users SET {field}=? WHERE tg_id=?", (value, tg_id))
+
+
+def get_json(user: dict, field: str) -> dict:
+    try:
+        return json.loads(user.get(field) or "{}")
+    except ValueError:
+        return {}
+
+
+def set_json(tg_id: int, field: str, value: dict) -> None:
+    assert field in {"credits", "seen_grades"}
+    _exec(f"UPDATE users SET {field}=? WHERE tg_id=?", (json.dumps(value, ensure_ascii=False), tg_id))
+
+
+def ai_used_today(user: dict, today: str) -> int:
+    return (user.get("ai_count") or 0) if user.get("ai_day") == today else 0
+
+
+def ai_inc(tg_id: int, today: str) -> None:
+    _exec("UPDATE users SET ai_count = CASE WHEN ai_day=? THEN ai_count+1 ELSE 1 END, ai_day=?, "
+          "ai_total=ai_total+1 WHERE tg_id=?", (today, today, tg_id))

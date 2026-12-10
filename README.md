@@ -1,0 +1,66 @@
+# 🎓 Canvas Buddy: a study assistant for Canvas LMS (Telegram bot)
+
+**English** · [Русский](README.ru.md)
+
+[![Telegram](https://img.shields.io/badge/Telegram-@canvas__buddy__kz__bot-26A5E4?logo=telegram&logoColor=white)](https://t.me/canvas_buddy_kz_bot)
+
+**Try it:** [@canvas_buddy_kz_bot](https://t.me/canvas_buddy_kz_bot) (for students on Innotech's Canvas)
+
+Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each student connects their own Canvas account. The bot then shows today's work and upcoming deadlines, tracks grades and messages the student when a new grade or teacher comment appears, estimates GPA, and reports attendance. It also has an AI tutor built on Claude, which helps with homework while following academic-integrity rules.
+
+## Features
+
+| Feature | What it does | Uses AI |
+|---|---|---|
+| 📅 Today | What's due today, what's overdue and unsubmitted, what's coming in the next 3 days | no |
+| ⏰ Deadlines | All assignments, quizzes and discussions for the next 2 weeks (or N days), with submitted / missing status | no |
+| 📊 Grades | Current score in every course, GPA estimate, latest graded work | no |
+| 🔔 New grade alerts | Background polling. The student gets a message when a grade appears or changes, including the teacher's comment | no |
+| ☀️ Morning plan | A daily digest at a time each student chooses (`/morning 07:30`) | no |
+| 🎓 GPA | Estimate from current course percentages on the Kazakhstan credit-system scale (A = 4.0 … F = 0). It uses the course's own letter grade when Canvas has one, and course credits can be set per student with `/credits` | no |
+| 🙋 Attendance | Attendance % per course, taken from Roll Call Attendance assignments | no |
+| 📚 Homework tutor | Pick an assignment; the bot pulls its description, rubric and due date from Canvas. It can break down the task, plan the work, explain the theory, or review your solution (text, photo or PDF) | yes |
+| 🧠 Study analysis | Where you're at risk and what to do first this week, based on grades and deadlines | yes |
+
+### Academic integrity by design
+The tutor explains, gives hints one step at a time, and reviews the student's own work. It will **not** write work to be submitted, answer questions from quizzes or exams that are still open (once the deadline passes it helps go through mistakes), paraphrase text to get past plagiarism or AI detectors, or invent sources. Open quizzes and exams are detected from Canvas metadata (`online_quiz`, `quiz_id`, due and lock dates) and from the assignment title.
+
+## Tech stack
+
+- **Python 3.12**, async **python-telegram-bot 22**
+- **Canvas LMS REST API** through **httpx**: `planner/items`, `courses?include[]=total_scores`, `students/submissions`, assignments with rubrics, and `Link` header pagination
+- **Claude API** (Anthropic SDK): Claude Haiku 5.5 by default, switchable to Sonnet or Opus. It uses adaptive thinking with an `effort` setting, prompt caching, the server-side `web_search` tool for explanations, multimodal input (photos, PDFs), and server-side refusal fallbacks
+- **SQLite** for users, settings, seen grades and AI usage counters
+- **cryptography (Fernet)**: students' Canvas tokens are encrypted at rest
+- **Docker** for VPS deployment
+
+## Architecture
+
+```
+bot.py      Telegram handlers, menus, per-user background jobs (grade polling, morning digest),
+            GPA / attendance logic, AI rate limiting, admin commands
+canvas.py   Async Canvas REST client: pagination, error mapping (401 → token invalid), HTML → text
+db.py       SQLite storage; Fernet encryption of Canvas tokens
+tutor.py    Claude calls: tutor (system prompt with integrity rules + assignment context) and analysis
+```
+
+How it works:
+- **Multi-user and private.** A student sends a personal Canvas access token. The bot validates it against `/users/self`, stores it encrypted and deletes the student's message from the chat right away. `/disconnect` wipes the token and all stored grade data.
+- **Grade alerts without spam.** On the first poll the bot silently records existing grades. After that it compares `score|grade|graded_at` per submission and only notifies about real changes. A revoked token is detected (HTTP 401), notifications pause, and the student is asked to reconnect.
+- **Cost control.** Everything except the tutor and the analysis runs without an LLM. AI requests have a daily limit per student (`DAILY_AI_LIMIT`). Tutor history is trimmed, and older images in the conversation are replaced with placeholders.
+
+## Running it
+
+```bash
+cp .env.example .env     # fill in TELEGRAM_BOT_TOKEN, ANTHROPIC_API_KEY, SECRET_KEY, ADMIN_IDS
+python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())"   # → SECRET_KEY
+docker build -t canvas-buddy .
+docker run -d --name canvas-buddy --restart unless-stopped --env-file .env -v "$PWD/data:/app/data" canvas-buddy
+```
+
+To use another university's Canvas, set `CANVAS_URL` in `.env`. All settings are documented in [.env.example](.env.example).
+
+## Commands
+
+`/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/hw` · `/analyze` · `/new` · `/settings` · `/morning HH:MM|off` · `/connect` · `/disconnect`
+Admin: `/stats` · `/block ID` · `/unblock ID`

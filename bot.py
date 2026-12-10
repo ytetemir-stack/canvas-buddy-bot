@@ -1,0 +1,1037 @@
+"""Canvas Buddy — учебный Telegram-бот для студентов: Canvas (дедлайны, оценки, GPA, посещаемость)
++ репетитор на Claude. Каждый студент подключает свой токен Canvas (/connect), токены хранятся зашифрованными.
+
+Настройки в .env (см. .env.example).
+"""
+
+import asyncio
+import base64
+import html
+import json
+import logging
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup,
+                      KeyboardButton, ReplyKeyboardMarkup, Update)
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest, Forbidden
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
+                          ContextTypes, MessageHandler, filters)
+
+import canvas
+import db
+import tutor
+
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("bot")
+
+BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+# Админы: без лимита на ИИ, видят /stats, могут /block. Остальные студенты пользуются с дневным лимитом.
+ADMINS = {int(x) for x in re.findall(r"\d+", os.environ.get("ADMIN_IDS", "") or os.environ.get("ALLOWED_USERS", ""))}
+# Если задан — только эти Telegram ID могут пользоваться ботом (закрытый режим). Пусто — открыт всем.
+WHITELIST = {int(x) for x in re.findall(r"\d+", os.environ.get("ONLY_USERS", ""))}
+DAILY_AI_LIMIT = int(os.environ.get("DAILY_AI_LIMIT", "10") or 0)
+TZ = timezone(timedelta(hours=float(os.environ.get("TZ_OFFSET", "5"))))
+GRADES_EVERY = max(10, int(os.environ.get("GRADES_CHECK_MINUTES", "30") or 30))
+CANVAS_PROFILE_URL = canvas.CANVAS_URL + "/profile/settings"
+MAX_HISTORY = 24  # сообщений диалога с репетитором в памяти
+
+BTN_TODAY, BTN_DL, BTN_GRADES, BTN_HW, BTN_AN = "📅 Сегодня", "⏰ Дедлайны", "📊 Оценки", "📚 Домашка", "🧠 Анализ учёбы"
+BTN_GPA, BTN_ATT = "🎓 GPA", "🙋 Посещаемость"
+MENU = ReplyKeyboardMarkup(
+    [[KeyboardButton(BTN_TODAY), KeyboardButton(BTN_DL)],
+     [KeyboardButton(BTN_GRADES), KeyboardButton(BTN_HW)],
+     [KeyboardButton(BTN_GPA), KeyboardButton(BTN_ATT)],
+     [KeyboardButton(BTN_AN)]],
+    resize_keyboard=True,
+)
+
+WEEKDAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+TYPE_ICON = {"assignment": "📝", "quiz": "❓", "discussion_topic": "💬", "calendar_event": "📌",
+             "wiki_page": "📄", "planner_note": "🗒"}
+
+# ================================================================ утилиты
+
+def esc(s) -> str:
+    return html.escape(str(s or ""), quote=False)
+
+
+def local(dt: datetime | None) -> datetime | None:
+    return dt.astimezone(TZ) if dt else None
+
+
+def fmt_when(dt: datetime | None, with_day: bool = True) -> str:
+    if not dt:
+        return "без срока"
+    dt = local(dt)
+    today = datetime.now(TZ).date()
+    d = dt.date()
+    if d == today:
+        day = "сегодня"
+    elif d == today + timedelta(days=1):
+        day = "завтра"
+    else:
+        day = f"{WEEKDAYS[dt.weekday()]} {dt:%d.%m}"
+    return f"{day} {dt:%H:%M}" if with_day else f"{dt:%H:%M}"
+
+
+def fmt_score(score, possible) -> str:
+    if score is None:
+        return "—"
+    s = f"{score:g}" if isinstance(score, (int, float)) else str(score)
+    if possible:
+        pct = (score / possible * 100) if isinstance(score, (int, float)) and possible else None
+        s += f"/{possible:g}" + (f" ({pct:.0f}%)" if pct is not None else "")
+    return s
+
+
+def chunks(text: str, limit: int = 3900) -> list[str]:
+    out = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        out.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    if text:
+        out.append(text)
+    return out
+
+
+async def send(bot, chat_id: int, text: str, **kw) -> None:
+    """HTML-сообщение; если Telegram не разобрал разметку — тем же текстом без тегов."""
+    for part in chunks(text):
+        try:
+            await bot.send_message(chat_id, part, parse_mode=ParseMode.HTML,
+                                   disable_web_page_preview=True, **kw)
+        except BadRequest as e:
+            if "parse" not in str(e).lower() and "tag" not in str(e).lower():
+                raise
+            plain = html.unescape(re.sub(r"<[^>]+>", "", part))
+            await bot.send_message(chat_id, plain, disable_web_page_preview=True, **kw)
+
+
+CONNECT_HELP = f"""<b>Как подключить Canvas</b> (1 минута)
+
+1. Откройте Canvas → <a href="{CANVAS_PROFILE_URL}">Аккаунт → Настройки</a>.
+2. Внизу раздела «Утверждённые интеграции» нажмите <b>«+ Новый маркер доступа»</b>.
+3. Назначение: <code>Canvas Buddy</code>, срок можно оставить пустым или поставить до конца семестра. Нажмите «Создать маркер».
+4. Скопируйте маркер (длинная строка вида <code>12345~AbCd…</code>) и пришлите его сюда одним сообщением.
+
+🔐 Токен хранится на сервере в зашифрованном виде и нужен только чтобы читать ваши курсы, задания и оценки. Сообщение с токеном бот сразу удалит из чата. Отключиться в любой момент: /disconnect, а сам токен можно удалить в тех же настройках Canvas."""
+
+
+def is_admin(update: Update) -> bool:
+    return bool(update.effective_user and update.effective_user.id in ADMINS)
+
+
+def guard(fn=None, *, need_canvas: bool = True):
+    """Регистрирует пользователя, проверяет блокировку и подключение Canvas.
+    Токен текущего пользователя кладёт в ctx.user_data["_tok"]."""
+    if fn is None:
+        return lambda f: guard(f, need_canvas=need_canvas)
+
+    async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        u = update.effective_user
+        msg = update.effective_message
+        if not u or not update.effective_chat or update.effective_chat.type != "private":
+            return
+        if WHITELIST and u.id not in WHITELIST and u.id not in ADMINS:
+            if msg:
+                await msg.reply_text(f"Бот пока работает в закрытом режиме. Ваш Telegram ID: {u.id}")
+            return
+        user = db.ensure(u.id, u.username or u.full_name or "")
+        if user.get("blocked"):
+            return
+        ctx.user_data["_user"] = user
+        ctx.user_data["_tok"] = db.token(user) if user.get("token_ok") else None
+        if need_canvas and not ctx.user_data["_tok"]:
+            if update.callback_query:
+                await update.callback_query.answer()
+            text = ("Canvas больше не принимает ваш токен — подключите заново.\n\n" if user.get("canvas_token") else "Сначала подключите свой Canvas.\n\n") + CONNECT_HELP
+            ctx.user_data["await_token"] = True
+            await send(ctx.bot, update.effective_chat.id, text)
+            return
+        try:
+            await fn(update, ctx)
+        except canvas.TokenInvalid as e:
+            db.set_field(u.id, "token_ok", 0)
+            await msg.reply_text(f"⚠️ {e}")
+        except canvas.CanvasError as e:
+            await msg.reply_text(f"⚠️ Canvas: {e}")
+        except tutor.TutorError as e:
+            await msg.reply_text(f"⚠️ {e}")
+        except Exception:
+            log.exception("Ошибка в обработчике")
+            await msg.reply_text("⚠️ Что-то пошло не так. Попробуйте ещё раз чуть позже.")
+    return wrapper
+
+
+def T(ctx) -> str:
+    return ctx.user_data["_tok"]
+
+
+async def typing(ctx, chat_id):
+    try:
+        await ctx.bot.send_chat_action(chat_id, ChatAction.TYPING)
+    except Exception:
+        pass
+
+
+# ================================================================ Canvas → текст
+
+def item_line(it: dict, show_day: bool = True) -> str:
+    p = it.get("plannable") or {}
+    kind = it.get("plannable_type", "")
+    icon = TYPE_ICON.get(kind, "•")
+    sub = it.get("submissions") or {}
+    when = canvas.parse_dt(p.get("due_at") or p.get("todo_date") or it.get("plannable_date"))
+    status = ""
+    if isinstance(sub, dict):
+        if sub.get("graded"):
+            status = " ✅ оценено"
+        elif sub.get("submitted"):
+            status = " ✅ сдано"
+        elif sub.get("missing"):
+            status = " ❗ не сдано"
+        elif sub.get("excused"):
+            status = " (освобождён)"
+    pts = f", {p['points_possible']:g} б." if p.get("points_possible") else ""
+    course = it.get("context_name") or ""
+    url = it.get("html_url") or ""
+    if url.startswith("/"):
+        url = canvas.CANVAS_URL + url
+    title = esc(p.get("title") or p.get("name") or "без названия")
+    if url:
+        title = f'<a href="{esc(url)}">{title}</a>'
+    return (f"{icon} <b>{esc(fmt_when(when, show_day))}</b> — {title}{status}\n"
+            f"     <i>{esc(course)}{pts}</i>")
+
+
+def is_done(it: dict) -> bool:
+    sub = it.get("submissions")
+    return isinstance(sub, dict) and bool(sub.get("submitted") or sub.get("graded") or sub.get("excused"))
+
+
+def needs_work(it: dict) -> bool:
+    return it.get("plannable_type") in ("assignment", "quiz", "discussion_topic") and not is_done(it)
+
+
+async def today_text(tok: str) -> str:
+    now = datetime.now(TZ)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    items = await canvas.planner(tok, start - timedelta(days=14), start + timedelta(days=4))
+    def when(it):
+        p = it.get("plannable") or {}
+        return local(canvas.parse_dt(p.get("due_at") or p.get("todo_date") or it.get("plannable_date")))
+    overdue = [i for i in items if when(i) and when(i) < now and needs_work(i)]
+    today = [i for i in items if when(i) and when(i).date() == now.date()]
+    soon = [i for i in items if when(i) and now.date() < when(i).date() <= (now + timedelta(days=3)).date() and not is_done(i)]
+
+    lines = [f"<b>📅 {WEEKDAYS[now.weekday()].capitalize()}, {now:%d.%m}</b>"]
+    if overdue:
+        lines.append("\n<b>❗ Просрочено и не сдано</b>")
+        lines += [item_line(i) for i in sorted(overdue, key=when)]
+    lines.append("\n<b>Сегодня</b>")
+    lines += [item_line(i, show_day=False) for i in sorted(today, key=when)] or ["Ничего не запланировано 🎉"]
+    if soon:
+        lines.append("\n<b>Ближайшие 3 дня</b>")
+        lines += [item_line(i) for i in sorted(soon, key=when)]
+    return "\n".join(lines)
+
+
+async def deadlines_text(tok: str, days: int = 14) -> str:
+    now = datetime.now(TZ)
+    items = await canvas.planner(tok, now, now + timedelta(days=days))
+    items = [i for i in items if i.get("plannable_type") != "planner_note"]
+    if not items:
+        return f"На ближайшие {days} дней дедлайнов нет 🎉"
+    def when(it):
+        p = it.get("plannable") or {}
+        return canvas.parse_dt(p.get("due_at") or p.get("todo_date") or it.get("plannable_date"))
+    items.sort(key=lambda i: when(i) or now)
+    lines = [f"<b>⏰ Дедлайны на {days} дней</b>"]
+    left = sum(1 for i in items if needs_work(i))
+    lines.append(f"Осталось сделать: <b>{left}</b> из {len(items)}\n")
+    lines += [item_line(i) for i in items]
+    return "\n".join(lines)
+
+
+async def all_graded(tok: str) -> tuple[list[dict], list[dict]]:
+    """(курсы, все оценённые работы с полями course_name)."""
+    cs = await canvas.courses(tok)
+    results = await asyncio.gather(*(canvas.graded_submissions(tok, c["id"]) for c in cs), return_exceptions=True)
+    subs = []
+    for c, r in zip(cs, results):
+        if isinstance(r, canvas.TokenInvalid):
+            raise r
+        if isinstance(r, Exception):
+            log.warning("Оценки курса %s: %s", c.get("id"), r)
+            continue
+        for s in r:
+            if s.get("score") is None and not s.get("grade"):
+                continue
+            s["course_name"] = c.get("course_code") or c.get("name")
+            subs.append(s)
+    subs.sort(key=lambda s: s.get("graded_at") or "", reverse=True)
+    return cs, subs
+
+
+def course_score(c: dict) -> str:
+    for e in c.get("enrollments") or []:
+        if e.get("type") in ("student", "StudentEnrollment"):
+            score = e.get("computed_current_score")
+            grade = e.get("computed_current_grade")
+            if score is None and not grade:
+                return "—"
+            return " ".join(x for x in [f"{score:g}%" if score is not None else "", grade or ""] if x)
+    return "—"
+
+
+def sub_line(s: dict) -> str:
+    a = s.get("assignment") or {}
+    when = local(canvas.parse_dt(s.get("graded_at")))
+    score = fmt_score(s.get("score"), a.get("points_possible"))
+    g = str(s.get("grade") or "")
+    if g and g.rstrip("%") != f"{s.get('score'):g}".rstrip("%") if isinstance(s.get("score"), (int, float)) else g:
+        score += f" [{esc(s['grade'])}]"
+    flags = " ⏰ опоздание" if s.get("late") else ""
+    return (f"• <b>{esc(score)}</b> — {esc(a.get('name', 'задание'))}{flags}\n"
+            f"     <i>{esc(s.get('course_name'))}{', ' + when.strftime('%d.%m') if when else ''}</i>")
+
+
+# ---------------------------------------------------------------- GPA
+# Кредитная система РК: процент → буква → балл (GPA 4.0). Шкалу можно поменять в .env (GPA_SCALE).
+DEFAULT_SCALE = "95:A:4.0,90:A-:3.67,85:B+:3.33,80:B:3.0,75:B-:2.67,70:C+:2.33,65:C:2.0,60:C-:1.67,55:D+:1.33,50:D:1.0,0:F:0"
+
+
+def _scale() -> list[tuple[float, str, float]]:
+    raw = os.environ.get("GPA_SCALE", "").strip() or DEFAULT_SCALE
+    out = []
+    for part in raw.split(","):
+        lo, letter, pts = part.strip().split(":")
+        out.append((float(lo), letter, float(pts)))
+    return sorted(out, reverse=True)
+
+
+SCALE = _scale()
+
+
+def to_letter(pct: float) -> tuple[str, float]:
+    for lo, letter, pts in SCALE:
+        if pct >= lo:
+            return letter, pts
+    return SCALE[-1][1], SCALE[-1][2]
+
+
+def enrollment(c: dict) -> dict:
+    for e in c.get("enrollments") or []:
+        if e.get("type") in ("student", "StudentEnrollment"):
+            return e
+    return {}
+
+
+def course_key(c: dict) -> str:
+    return str(c.get("course_code") or c.get("name") or c.get("id"))
+
+
+def gpa_rows(cs: list[dict], credits: dict) -> tuple[list[dict], float | None, bool]:
+    """Строки по курсам и средний GPA. Третий элемент — заданы ли кредиты хоть у одного курса."""
+    has_credits = bool(credits)
+    rows = []
+    for c in cs:
+        e = enrollment(c)
+        pct = e.get("computed_current_score")
+        key = course_key(c)
+        cr = credits.get(key, None if has_credits else 1)
+        row = {"name": c.get("name"), "key": key, "pct": pct, "credits": cr}
+        if pct is not None:
+            row["letter"], row["points"] = to_letter(pct)
+            # если в курсе настроена буквенная шкала вуза — верим букве из Canvas
+            canvas_letter = str(e.get("computed_current_grade") or "").strip().upper()
+            by_letter = {l.upper(): (l, p) for _, l, p in SCALE}
+            if canvas_letter in by_letter:
+                row["letter"], row["points"] = by_letter[canvas_letter]
+        rows.append(row)
+    counted = [r for r in rows if r["pct"] is not None and r["credits"]]
+    total = sum(r["credits"] for r in counted)
+    gpa = sum(r["points"] * r["credits"] for r in counted) / total if total else None
+    return rows, gpa, has_credits
+
+
+async def gpa_text(tok: str, credits: dict) -> str:
+    cs = await canvas.courses(tok)
+    rows, gpa, has_credits = gpa_rows(cs, credits)
+    lines = ["<b>🎓 GPA (по текущим оценкам Canvas)</b>"]
+    for r in rows:
+        cr = r["credits"]
+        crs = f", {cr:g} кр." if has_credits and cr else (", не учитывается" if has_credits and not cr else "")
+        if r["pct"] is None:
+            lines.append(f"• {esc(r['name'])}: <i>оценок ещё нет</i>{esc(crs)}")
+        else:
+            lines.append(f"• {esc(r['name'])}: {r['pct']:g}% → <b>{r['letter']}</b> ({r['points']:.2f}){esc(crs)}")
+    if gpa is None:
+        lines.append("\nПосчитать GPA пока не из чего: ни по одному курсу нет оценок.")
+    else:
+        lines.append(f"\n<b>GPA: {gpa:.2f}</b> из 4.00")
+    if not has_credits:
+        lines.append("\n<i>Сейчас все курсы считаются с одинаковым весом. Чтобы считать по кредитам, задайте их, например:</i>\n"
+                     "<code>/credits " + esc(rows[0]["key"] if rows else "MATH101") + " 5</code>\n"
+                     "<i>(0 — не учитывать курс). Коды курсов покажет /credits.</i>")
+    lines.append("<i>Это прогноз по текущим процентам в Canvas. Официальный GPA считает вуз по итоговым оценкам.</i>")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- посещаемость
+# В Canvas посещаемость видна, только если преподаватель ведёт её через Roll Call Attendance
+# (или отдельным заданием «Посещаемость»): тогда это обычное оценённое задание с процентом.
+ATT_RE = re.compile(os.environ.get("ATTENDANCE_PATTERN", "").strip() or r"roll\s*call|attendance|посещ|қатысу|явк", re.I)
+
+
+async def attendance_text(tok: str) -> str:
+    cs = await canvas.courses(tok)
+    results = await asyncio.gather(*(canvas.attendance_submissions(tok, c["id"], ATT_RE) for c in cs), return_exceptions=True)
+    lines = ["<b>🙋 Посещаемость по курсам</b>"]
+    found = 0
+    for c, r in zip(cs, results):
+        if isinstance(r, Exception) or not r:
+            continue
+        for s in r:
+            a = s.get("assignment") or {}
+            score, possible = s.get("score"), a.get("points_possible")
+            if score is None:
+                val = "ещё не выставлена"
+            elif possible:
+                val = f"<b>{score / possible * 100:.0f}%</b>"
+            else:
+                val = f"<b>{esc(s.get('grade') or score)}</b>"
+            pct = score / possible * 100 if score is not None and possible else None
+            warn = " ⚠️" if pct is not None and pct < 80 else ""
+            lines.append(f"• {esc(c.get('name'))}: {val}{warn}")
+            found += 1
+    missing = [c.get("name") for c, r in zip(cs, results) if not r or isinstance(r, Exception)]
+    if not found:
+        return ("<b>🙋 Посещаемость</b>\nВ Canvas нет данных о посещаемости ни по одному курсу. "
+                "Она появляется только если преподаватель отмечает её через Roll Call Attendance "
+                "(или ведёт заданием «Посещаемость»). Если вуз ведёт её в другой системе (Platonus, Univer и т.п.), бот её не видит.")
+    if missing:
+        lines.append("\n<i>Нет данных в Canvas: " + esc(", ".join(missing)) + "</i>")
+    lines.append("<i>⚠️ — меньше 80%: в вузах РК при низкой посещаемости могут не допустить к экзамену, уточните порог у эдвайзера.</i>")
+    return "\n".join(lines)
+
+
+async def grades_text(tok: str, credits: dict) -> str:
+    cs, subs = await all_graded(tok)
+    lines = ["<b>📊 Текущие оценки по курсам</b>"]
+    rows, gpa, _ = gpa_rows(cs, credits)
+    for c, r in zip(cs, rows):
+        letter = f" → {r['letter']}" if r.get("letter") and r["letter"] not in course_score(c).split() else ""
+        lines.append(f"• {esc(c.get('name'))}: <b>{esc(course_score(c))}{letter}</b>")
+    if gpa is not None:
+        lines.append(f"Прогноз GPA: <b>{gpa:.2f}</b> (подробнее /gpa)")
+    lines.append("\n<b>Последние оценённые работы</b>")
+    lines += [sub_line(s) for s in subs[:12]] or ["Пока нет оценок."]
+    return "\n".join(lines)
+
+
+def sub_key(s: dict) -> str:
+    return f"{s.get('score')}|{s.get('grade')}|{s.get('graded_at')}"
+
+
+# ================================================================ фоновые задачи
+
+async def check_grades(app: Application, user: dict) -> int:
+    """Новые/изменённые оценки одного студента. Первый прогон молча запоминает уже выставленные."""
+    tok = db.token(user)
+    if not tok:
+        return 0
+    seen = db.get_json(user, "seen_grades")
+    first_run = not user.get("grades_initialized")
+    _, subs = await all_graded(tok)
+    new = []
+    for s in subs:
+        k = str(s.get("id"))
+        if seen.get(k) != sub_key(s):
+            if k in seen or not first_run:
+                new.append(s)
+            seen[k] = sub_key(s)
+    db.set_json(user["tg_id"], "seen_grades", seen)
+    db.set_field(user["tg_id"], "grades_initialized", 1)
+    if first_run or not new or not user.get("notify_grades"):
+        return 0
+    text = "<b>🔔 Новые оценки</b>\n" + "\n".join(sub_line(s) for s in new[:15])
+    for s in new[:15]:
+        comments = [c.get("comment") for c in s.get("submission_comments") or [] if c.get("comment")]
+        if comments:
+            text += f"\n💬 <i>{esc((s.get('assignment') or {}).get('name'))}</i>: {esc(comments[-1][:500])}"
+    await send(app.bot, user["tg_id"], text)
+    return len(new)
+
+
+async def _for_user(app: Application, user: dict, job) -> None:
+    try:
+        await job(app, user)
+    except canvas.TokenInvalid:
+        db.set_field(user["tg_id"], "token_ok", 0)
+        try:
+            await send(app.bot, user["tg_id"], "⚠️ Canvas перестал принимать ваш токен (удалён или истёк), "
+                                               "поэтому уведомления остановлены. Подключите заново: /connect")
+        except Exception:
+            pass
+    except Forbidden:
+        log.info("Пользователь %s заблокировал бота — отключаю уведомления", user["tg_id"])
+        db.set_field(user["tg_id"], "notify_grades", 0)
+        db.set_field(user["tg_id"], "morning", "")
+    except Exception as e:
+        log.warning("Фоновая задача для %s: %s", user["tg_id"], e)
+
+
+async def grades_loop(app: Application) -> None:
+    await asyncio.sleep(15)
+    sem = asyncio.Semaphore(4)  # не больше 4 студентов одновременно, чтобы не душить Canvas
+
+    async def one(user):
+        async with sem:
+            await _for_user(app, user, check_grades)
+
+    while True:
+        users = db.all_connected()
+        await asyncio.gather(*(one(u) for u in users))
+        await asyncio.sleep(GRADES_EVERY * 60)
+
+
+async def send_morning(app: Application, user: dict) -> None:
+    tok = db.token(user)
+    if tok:
+        await send(app.bot, user["tg_id"], "☀️ Доброе утро! План на сегодня:\n\n" + await today_text(tok))
+
+
+async def morning_loop(app: Application) -> None:
+    """Раз в минуту: кому сейчас пора присылать утренний план (у каждого своё время)."""
+    while True:
+        now = datetime.now(TZ)
+        await asyncio.sleep(60 - now.second + 1)
+        hhmm = datetime.now(TZ).strftime("%H:%M")
+        users = [u for u in db.all_connected() if (u.get("morning") or "") == hhmm]
+        for u in users:
+            await _for_user(app, u, send_morning)
+
+
+# ================================================================ команды
+
+HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
+
+{BTN_TODAY} /today — что сегодня, что просрочено, что на ближайшие 3 дня
+{BTN_DL} /deadlines — все дедлайны на 2 недели (/deadlines 30 — на 30 дней)
+{BTN_GRADES} /grades — оценки по курсам и последние оценённые работы
+{BTN_GPA} /gpa — прогноз GPA по текущим процентам (кредиты курсов: /credits)
+{BTN_ATT} /attendance — посещаемость, если преподаватели ведут её в Canvas
+{BTN_HW} /hw — выбрать задание и разобрать его с репетитором
+{BTN_AN} /analyze — разбор учёбы: где риск, что делать в первую очередь
+/new — начать новый разговор с репетитором
+/settings — утренний план и уведомления о новых оценках
+/connect, /disconnect — подключить или отключить свой Canvas
+
+Просто напишите вопрос (или пришлите фото/PDF своего решения) — ответит репетитор. Если выбрано задание через /hw, он учитывает его условие.
+🎓 Репетитор соблюдает академическую честность: объясняет, подсказывает и проверяет, но не пишет работу за вас, не даёт ответы на открытые тесты и экзамены и не помогает обходить антиплагиат.
+
+Сам бот присылает утренний план (по умолчанию в 08:00) и уведомления о новых оценках."""
+
+
+@guard(need_canvas=False)
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(HELP, parse_mode=ParseMode.HTML, reply_markup=MENU, disable_web_page_preview=True)
+    if not ctx.user_data.get("_tok"):
+        ctx.user_data["await_token"] = True
+        await send(ctx.bot, update.effective_chat.id, CONNECT_HELP)
+
+
+@guard(need_canvas=False)
+async def cmd_connect(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data["await_token"] = True
+    await send(ctx.bot, update.effective_chat.id, CONNECT_HELP)
+
+
+async def try_connect(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tok: str) -> None:
+    chat = update.effective_chat.id
+    try:
+        await update.message.delete()  # не оставляем токен в истории чата
+    except Exception:
+        pass
+    try:
+        me = await canvas.me(tok)
+    except canvas.TokenInvalid:
+        await ctx.bot.send_message(chat, "❌ Canvas не принял этот токен. Проверьте, что скопировали его целиком, и пришлите ещё раз.")
+        return
+    except Exception as e:
+        log.warning("Проверка токена: %s", e)
+        await ctx.bot.send_message(chat, "⚠️ Не получилось связаться с Canvas. Попробуйте через пару минут.")
+        return
+    db.set_token(update.effective_user.id, tok, me.get("name") or "")
+    ctx.user_data.pop("await_token", None)
+    await ctx.bot.send_message(chat, f"✅ Canvas подключён: {me.get('name', '')}. Сообщение с токеном я удалил.\n\n"
+                                     "Попробуйте «📅 Сегодня» или «📊 Оценки». Уведомления о новых оценках начнут приходить "
+                                     "в течение получаса (уже выставленные оценки бот просто запомнит).",
+                               reply_markup=MENU)
+
+
+@guard(need_canvas=False)
+async def cmd_disconnect(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    db.forget(update.effective_user.id)
+    for k in ("history", "hw", "_tok"):
+        ctx.user_data.pop(k, None)
+    await update.message.reply_text(
+        "Готово: токен и данные о ваших оценках удалены из бота. "
+        f"Сам токен можно удалить и в Canvas: {CANVAS_PROFILE_URL}\nПодключиться снова: /connect")
+
+
+def settings_view(user: dict) -> tuple[str, InlineKeyboardMarkup]:
+    m = user.get("morning") or ""
+    text = (f"<b>Настройки</b>\n\n☀️ Утренний план: <b>{esc(m) if m else 'выключен'}</b>\n"
+            f"🔔 Уведомления о новых оценках: <b>{'включены' if user.get('notify_grades') else 'выключены'}</b>\n\n"
+            "Время плана можно поставить своё: <code>/morning 07:30</code>")
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("☀️ Выключить план" if m else "☀️ Включить план (08:00)", callback_data="set:morning")],
+        [InlineKeyboardButton("🔕 Выключить оценки" if user.get("notify_grades") else "🔔 Включить оценки", callback_data="set:notify")],
+    ])
+    return text, kb
+
+
+@guard(need_canvas=False)
+async def cmd_settings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    text, kb = settings_view(ctx.user_data["_user"])
+    await send(ctx.bot, update.effective_chat.id, text, reply_markup=kb)
+
+
+@guard(need_canvas=False)
+async def on_settings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = update.effective_user.id
+    user = ctx.user_data["_user"]
+    if q.data == "set:morning":
+        db.set_field(uid, "morning", "" if user.get("morning") else "08:00")
+    else:
+        db.set_field(uid, "notify_grades", 0 if user.get("notify_grades") else 1)
+    text, kb = settings_view(db.get(uid))
+    try:
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except BadRequest:
+        pass
+
+
+@guard(need_canvas=False)
+async def cmd_morning(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    arg = (ctx.args or [""])[0].lower()
+    m = re.fullmatch(r"(\d{1,2})[:.](\d{2})", arg)
+    if arg in ("off", "выкл", "0"):
+        db.set_field(update.effective_user.id, "morning", "")
+        await update.message.reply_text("Утренний план выключен. Включить: /morning 08:00")
+    elif m and int(m[1]) < 24 and int(m[2]) < 60:
+        t = f"{int(m[1]):02d}:{m[2]}"
+        db.set_field(update.effective_user.id, "morning", t)
+        await update.message.reply_text(f"Утренний план будет приходить в {t} (время Алматы).")
+    else:
+        await update.message.reply_text("Формат: /morning 07:30 или /morning off")
+
+
+# ---------------------------------------------------------------- админ
+
+@guard(need_canvas=False)
+async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    users = db.all_users()
+    today = datetime.now(TZ).date().isoformat()
+    connected = [u for u in users if u.get("canvas_token") and u.get("token_ok")]
+    ai_today = sum(u.get("ai_count") or 0 for u in users if u.get("ai_day") == today)
+    top = sorted(users, key=lambda u: u.get("ai_total") or 0, reverse=True)[:10]
+    lines = [f"<b>Статистика</b>\nВсего пользователей: {len(users)}\nПодключили Canvas: {len(connected)}\n"
+             f"Вопросов к ИИ сегодня: {ai_today} (лимит {DAILY_AI_LIMIT or '∞'}/чел.)\n", "<b>Самые активные (всего вопросов):</b>"]
+    lines += [f"• <code>{u['tg_id']}</code> @{esc(u.get('tg_name'))} {esc(u.get('canvas_name') or '')} — {u.get('ai_total') or 0}"
+              + (" ⛔" if u.get("blocked") else "") for u in top]
+    lines.append("\n/block ID — заблокировать, /unblock ID — разблокировать")
+    await send(ctx.bot, update.effective_chat.id, "\n".join(lines))
+
+
+@guard(need_canvas=False)
+async def cmd_block(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    if not ctx.args or not ctx.args[0].isdigit():
+        await update.message.reply_text("Формат: /block 123456789")
+        return
+    val = 1 if update.message.text.startswith("/block") else 0
+    db.ensure(int(ctx.args[0]), "")
+    db.set_field(int(ctx.args[0]), "blocked", val)
+    await update.message.reply_text("Заблокирован." if val else "Разблокирован.")
+
+
+@guard
+async def cmd_today(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await typing(ctx, update.effective_chat.id)
+    await send(ctx.bot, update.effective_chat.id, await today_text(T(ctx)))
+
+
+@guard
+async def cmd_deadlines(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await typing(ctx, update.effective_chat.id)
+    days = 14
+    if ctx.args and ctx.args[0].isdigit():
+        days = max(1, min(90, int(ctx.args[0])))
+    await send(ctx.bot, update.effective_chat.id, await deadlines_text(T(ctx), days))
+
+
+@guard
+async def cmd_grades(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await typing(ctx, update.effective_chat.id)
+    await send(ctx.bot, update.effective_chat.id, await grades_text(T(ctx), db.get_json(ctx.user_data["_user"], "credits")))
+
+
+@guard
+async def cmd_analyze(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat.id
+    if not await ai_allowed(update, ctx):
+        return
+    await update.message.reply_text("🧠 Собираю данные из Canvas и анализирую, ~1 минута…")
+    await typing(ctx, chat)
+    now = datetime.now(TZ)
+    cs, subs = await all_graded(T(ctx))
+    items = await canvas.planner(T(ctx), now - timedelta(days=14), now + timedelta(days=14))
+    dump = [f"Сегодня {now:%d.%m.%Y} ({WEEKDAYS[now.weekday()]}).", "", "КУРСЫ (текущий итог):"]
+    rows, gpa, _ = gpa_rows(cs, db.get_json(ctx.user_data["_user"], "credits"))
+    dump += [f"- {c.get('name')}: {course_score(c)}" + (f" → {r['letter']} ({r['points']:.2f})" if r.get("letter") else "")
+             for c, r in zip(cs, rows)]
+    if gpa is not None:
+        dump.append(f"Прогноз GPA по текущим процентам: {gpa:.2f} из 4.00")
+    att = [s for s in subs if ATT_RE.search((s.get("assignment") or {}).get("name", ""))]
+    if att:
+        dump += ["", "ПОСЕЩАЕМОСТЬ (Roll Call):"]
+        dump += [f"- {s.get('course_name')}: {fmt_score(s.get('score'), (s.get('assignment') or {}).get('points_possible'))}" for s in att]
+    dump += ["", "ОЦЕНЁННЫЕ РАБОТЫ (последние 40):"]
+    for s in subs[:40]:
+        a = s.get("assignment") or {}
+        dump.append(f"- {s.get('course_name')} | {a.get('name')} | {fmt_score(s.get('score'), a.get('points_possible'))}"
+                    f" | оценено {(s.get('graded_at') or '')[:10]}{' | опоздание' if s.get('late') else ''}")
+    dump += ["", "ЗАДАНИЯ ±14 ДНЕЙ:"]
+    for it in items:
+        p = it.get("plannable") or {}
+        sub = it.get("submissions") or {}
+        st = ("оценено" if sub.get("graded") else "сдано" if sub.get("submitted") else
+              "НЕ СДАНО/просрочено" if sub.get("missing") else "не сдано") if isinstance(sub, dict) else "-"
+        dump.append(f"- {it.get('context_name')} | {it.get('plannable_type')} | {p.get('title')} | срок "
+                    f"{fmt_when(canvas.parse_dt(p.get('due_at') or it.get('plannable_date')))} | {st}"
+                    f"{' | ' + format(p['points_possible'], 'g') + ' б.' if p.get('points_possible') else ''}")
+    answer = await tutor.analyze("\n".join(dump))
+    db.ai_inc(update.effective_user.id, datetime.now(TZ).date().isoformat())
+    await send(ctx.bot, chat, answer)
+
+
+@guard
+async def cmd_gpa(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await typing(ctx, update.effective_chat.id)
+    await send(ctx.bot, update.effective_chat.id, await gpa_text(T(ctx), db.get_json(ctx.user_data["_user"], "credits")))
+
+
+@guard
+async def cmd_attendance(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await typing(ctx, update.effective_chat.id)
+    await send(ctx.bot, update.effective_chat.id, await attendance_text(T(ctx)))
+
+
+@guard
+async def cmd_credits(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/credits — показать; /credits КОД 5 — задать; /credits КОД 0 — не учитывать; /credits reset — сбросить."""
+    uid = update.effective_user.id
+    credits = db.get_json(ctx.user_data["_user"], "credits")
+    cs = await canvas.courses(T(ctx))
+    keys = {course_key(c).lower(): course_key(c) for c in cs}
+    args = ctx.args or []
+    if args and args[0].lower() == "reset":
+        db.set_json(uid, "credits", {})
+        await update.message.reply_text("Кредиты сброшены: все курсы снова с одинаковым весом.")
+        return
+    if len(args) >= 2:
+        code, val = " ".join(args[:-1]), args[-1].replace(",", ".")
+        key = keys.get(code.lower()) or next((k for low, k in keys.items() if code.lower() in low), None)
+        try:
+            num = float(val)
+        except ValueError:
+            num = None
+        if not key or num is None or num < 0:
+            await update.message.reply_text("Формат: /credits КОД_КУРСА 5 (коды — в списке /credits)")
+            return
+        credits[key] = num
+        db.set_json(uid, "credits", credits)
+    lines = ["<b>Кредиты курсов</b> (для расчёта GPA)"]
+    for c in cs:
+        k = course_key(c)
+        v = credits.get(k)
+        lines.append(f"• <code>{esc(k)}</code> — {esc(c.get('name'))}: <b>{'не задано' if v is None else format(v, 'g')}</b>")
+    lines.append("\nЗадать: <code>/credits КОД 5</code> · не учитывать курс: <code>/credits КОД 0</code> · сбросить: <code>/credits reset</code>")
+    if credits:
+        lines.append("<i>Если кредиты заданы хотя бы у одного курса, курсы без кредитов в GPA не входят.</i>")
+    await send(ctx.bot, update.effective_chat.id, "\n".join(lines))
+
+
+@guard(need_canvas=False)
+async def cmd_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data.pop("history", None)
+    ctx.user_data.pop("hw", None)
+    await update.message.reply_text("Начали с чистого листа. Выберите задание через /hw или просто задайте вопрос.")
+
+
+@guard
+async def cmd_hw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await typing(ctx, update.effective_chat.id)
+    now = datetime.now(TZ)
+    items = await canvas.planner(T(ctx), now - timedelta(days=7), now + timedelta(days=21))
+    rows = []
+    for it in items:
+        if it.get("plannable_type") not in ("assignment", "quiz", "discussion_topic"):
+            continue
+        p = it.get("plannable") or {}
+        aid = it.get("plannable_id") if it.get("plannable_type") == "assignment" else p.get("assignment_id")
+        if not aid or not it.get("course_id"):
+            continue
+        mark = "✅ " if is_done(it) else ""
+        when = canvas.parse_dt(p.get("due_at") or it.get("plannable_date"))
+        label = f"{mark}{fmt_when(when)} · {p.get('title', '')}"[:60]
+        rows.append([InlineKeyboardButton(label, callback_data=f"hw:{it['course_id']}:{aid}")])
+    if not rows:
+        await update.message.reply_text("Заданий на ближайшие 3 недели не нашёл. Можно просто задать вопрос текстом.")
+        return
+    await update.message.reply_text("Выберите задание:", reply_markup=InlineKeyboardMarkup(rows[:30]))
+
+
+HW_ACTIONS = {
+    "explain": ("🔍 Разбор задания", "Разбери это задание: что именно требуется, критерии оценки, на что обратить внимание, типичные ошибки."),
+    "plan": ("🗺 План", "Составь пошаговый план выполнения этого задания с примерным временем на каждый шаг, учитывая срок сдачи."),
+    "theory": ("📖 Объясни тему", "Объясни теорию и методы, которые нужны для этого задания, с примером на похожей (но другой) задаче."),
+    "check": ("✅ Проверить решение", None),
+}
+
+
+def hw_keyboard() -> InlineKeyboardMarkup:
+    b = [InlineKeyboardButton(v[0], callback_data=f"act:{k}") for k, v in HW_ACTIONS.items()]
+    return InlineKeyboardMarkup([b[:2], b[2:]])
+
+
+@guard
+async def on_hw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    _, cid, aid = q.data.split(":")
+    a = await canvas.assignment(T(ctx), int(cid), int(aid))
+    course = next((c for c in await canvas.courses(T(ctx)) if c["id"] == int(cid)), {})
+    desc = canvas.html_to_text(a.get("description"))
+    due = canvas.parse_dt(a.get("due_at"))
+    ctx_lines = [
+        f"Курс: {course.get('name', cid)}",
+        f"Задание: {a.get('name')}",
+        f"Срок: {fmt_when(due)} (сейчас {datetime.now(TZ):%d.%m %H:%M})",
+        f"Баллы: {a.get('points_possible')}",
+        f"Формат сдачи: {', '.join(a.get('submission_types') or [])}",
+    ]
+    if a.get("allowed_extensions"):
+        ctx_lines.append(f"Допустимые файлы: {', '.join(a['allowed_extensions'])}")
+    rubric = a.get("rubric") or []
+    if rubric:
+        ctx_lines.append("Критерии (рубрика):")
+        ctx_lines += [f"- {r.get('description')}: {r.get('points')} б. {r.get('long_description') or ''}".strip() for r in rubric]
+    is_test = bool(a.get("is_quiz_assignment") or a.get("quiz_id") or "online_quiz" in (a.get("submission_types") or [])
+                   or re.search(r"exam|midterm|quiz|экзам|тест|контрольн|рубежн|емтихан|аралық бақылау", a.get("name") or "", re.I))
+    closed = bool(due and due < datetime.now(timezone.utc) and (a.get("lock_at") is None or canvas.parse_dt(a["lock_at"]) < datetime.now(timezone.utc)))
+    if is_test and not closed:
+        ctx_lines.append("ВНИМАНИЕ: это тест/экзам/контрольная, и он ещё открыт. Ответы на его вопросы не давай и конкретные вопросы не решай — "
+                         "только общее объяснение тем и как готовиться.")
+    elif is_test:
+        ctx_lines.append("Это тест/экзам, срок уже прошёл: можно разбирать вопросы и ошибки студента для работы над ошибками.")
+    ctx_lines.append("Описание:\n" + (desc[:15000] or "(описание пустое — возможно, задание в приложенном файле)"))
+    ctx.user_data["hw"] = {"title": a.get("name"), "context": "\n".join(ctx_lines), "url": a.get("html_url"),
+                           "test_open": bool(is_test and not closed)}
+    ctx.user_data["history"] = []
+
+    preview = desc[:1200] + ("…" if len(desc) > 1200 else "")
+    text = (f"<b>📝 {esc(a.get('name'))}</b>\n<i>{esc(course.get('name', ''))}</i>\n"
+            f"Срок: <b>{esc(fmt_when(due))}</b> · {esc(a.get('points_possible') or '—')} б.\n\n"
+            f"{esc(preview) or '<i>Описание пустое — задание, скорее всего, в файле. Пришлите его сюда фото или PDF.</i>'}\n\n"
+            + ("🔒 <b>Это открытый тест/экзам.</b> С ответами на его вопросы не помогу, но объясню темы и помогу подготовиться.\n\n"
+               if is_test and not closed else "")
+            + "Что делаем? Можно и просто написать вопрос.")
+    await send(ctx.bot, update.effective_chat.id, text, reply_markup=hw_keyboard())
+
+
+@guard
+async def on_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    key = q.data.split(":")[1]
+    if "hw" not in ctx.user_data:
+        await q.message.reply_text("Сначала выберите задание: /hw")
+        return
+    if key == "check":
+        await q.message.reply_text("Пришлите своё решение: текстом, фото или PDF. Я проверю по условию и критериям.")
+        return
+    await ask_tutor(update, ctx, [{"type": "text", "text": HW_ACTIONS[key][1]}])
+
+
+async def ai_allowed(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
+    if is_admin(update) or not DAILY_AI_LIMIT:
+        return True
+    user = db.get(update.effective_user.id)
+    if db.ai_used_today(user, datetime.now(TZ).date().isoformat()) < DAILY_AI_LIMIT:
+        return True
+    await ctx.bot.send_message(update.effective_chat.id,
+                               f"На сегодня лимит вопросов к ИИ исчерпан ({DAILY_AI_LIMIT} в день). Завтра лимит обновится. "
+                               "Дедлайны, оценки, GPA и уведомления работают без ограничений.")
+    return False
+
+
+async def ask_tutor(update: Update, ctx: ContextTypes.DEFAULT_TYPE, content: list[dict]):
+    chat = update.effective_chat.id
+    if not await ai_allowed(update, ctx):
+        return
+    history: list = ctx.user_data.setdefault("history", [])
+    history.append({"role": "user", "content": content})
+    await typing(ctx, chat)
+    hw = ctx.user_data.get("hw") or {}
+    try:
+        answer = await tutor.tutor(history, hw.get("context", ""))
+    except Exception:
+        history.pop()
+        raise
+    history.append({"role": "assistant", "content": answer})
+    db.ai_inc(update.effective_user.id, datetime.now(TZ).date().isoformat())
+    # в памяти держим только последние сообщения; картинки из старых сообщений убираем
+    del history[:-MAX_HISTORY]
+    while history and history[0]["role"] != "user":
+        history.pop(0)
+    for m in history[:-2]:
+        if isinstance(m["content"], list):
+            m["content"] = [b if b.get("type") == "text" else {"type": "text", "text": "[файл, присланный ранее]"}
+                            for b in m["content"]]
+    await send(ctx.bot, chat, answer)
+
+
+@guard(need_canvas=False)
+async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    t = update.message.text.strip()
+    m = re.search(canvas.TOKEN_RE, t)
+    if m:
+        await try_connect(update, ctx, m.group(0))
+        return
+    if not ctx.user_data.get("_tok"):
+        if ctx.user_data.get("await_token") and len(t) > 30 and " " not in t:
+            await try_connect(update, ctx, t)
+            return
+        ctx.user_data["await_token"] = True
+        await send(ctx.bot, update.effective_chat.id, "Сначала подключите свой Canvas.\n\n" + CONNECT_HELP)
+        return
+    routes = {BTN_TODAY: cmd_today, BTN_DL: cmd_deadlines, BTN_GRADES: cmd_grades, BTN_HW: cmd_hw, BTN_AN: cmd_analyze,
+              BTN_GPA: cmd_gpa, BTN_ATT: cmd_attendance}
+    if t in routes:
+        ctx.args = []
+        await routes[t](update, ctx)
+        return
+    await ask_tutor(update, ctx, [{"type": "text", "text": t}])
+
+
+@guard
+async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    m = update.message
+    caption = (m.caption or "").strip() or "Вот моё решение / материал. Проверь и прокомментируй."
+    if m.photo:
+        f = await m.photo[-1].get_file()
+        data = bytes(await f.download_as_bytearray())
+        block = {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                             "data": base64.b64encode(data).decode()}}
+    elif m.document:
+        doc = m.document
+        if (doc.file_size or 0) > 20 * 1024 * 1024:
+            await m.reply_text("Файл больше 20 МБ — Telegram не даёт боту его скачать.")
+            return
+        name = (doc.file_name or "").lower()
+        f = await doc.get_file()
+        data = bytes(await f.download_as_bytearray())
+        if name.endswith(".pdf") or doc.mime_type == "application/pdf":
+            block = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                                    "data": base64.b64encode(data).decode()}}
+        elif (doc.mime_type or "").startswith("image/"):
+            block = {"type": "image", "source": {"type": "base64", "media_type": doc.mime_type,
+                                                 "data": base64.b64encode(data).decode()}}
+        else:
+            try:
+                txt = data.decode("utf-8")
+            except UnicodeDecodeError:
+                await m.reply_text("Понимаю PDF, фото и текстовые файлы (код, .txt, .md). Word пока сохраните в PDF.")
+                return
+            block = {"type": "text", "text": f"Файл {doc.file_name}:\n{txt[:100000]}"}
+    else:
+        return
+    await ask_tutor(update, ctx, [block, {"type": "text", "text": caption}])
+
+
+# ================================================================ запуск
+
+async def post_init(app: Application) -> None:
+    await app.bot.set_my_commands([
+        BotCommand("today", "Что сегодня"),
+        BotCommand("deadlines", "Дедлайны на 2 недели"),
+        BotCommand("grades", "Оценки"),
+        BotCommand("gpa", "GPA"),
+        BotCommand("attendance", "Посещаемость"),
+        BotCommand("credits", "Кредиты курсов для GPA"),
+        BotCommand("hw", "Помощь с заданием"),
+        BotCommand("analyze", "Анализ учёбы"),
+        BotCommand("new", "Новый разговор"),
+        BotCommand("settings", "Утренний план и уведомления"),
+        BotCommand("connect", "Подключить Canvas"),
+        BotCommand("disconnect", "Отключить Canvas и удалить данные"),
+        BotCommand("help", "Помощь"),
+    ])
+    log.info("Пользователей с подключённым Canvas: %s", len(db.all_connected()))
+    app.bot_data["bg"] = [asyncio.create_task(grades_loop(app)), asyncio.create_task(morning_loop(app))]
+
+
+async def post_stop(app: Application) -> None:
+    for t in app.bot_data.get("bg", []):
+        t.cancel()
+    await canvas.close()
+
+
+def main() -> None:
+    db.init()
+    app = (Application.builder().token(BOT_TOKEN).concurrent_updates(True)
+           .post_init(post_init).post_stop(post_stop).build())
+    app.add_handler(CommandHandler(["start", "help", "menu"], cmd_start))
+    app.add_handler(CommandHandler("today", cmd_today))
+    app.add_handler(CommandHandler(["deadlines", "dl"], cmd_deadlines))
+    app.add_handler(CommandHandler("grades", cmd_grades))
+    app.add_handler(CommandHandler("gpa", cmd_gpa))
+    app.add_handler(CommandHandler(["attendance", "att"], cmd_attendance))
+    app.add_handler(CommandHandler("credits", cmd_credits))
+    app.add_handler(CommandHandler("hw", cmd_hw))
+    app.add_handler(CommandHandler("analyze", cmd_analyze))
+    app.add_handler(CommandHandler("new", cmd_new))
+    app.add_handler(CommandHandler("connect", cmd_connect))
+    app.add_handler(CommandHandler("disconnect", cmd_disconnect))
+    app.add_handler(CommandHandler("settings", cmd_settings))
+    app.add_handler(CommandHandler("morning", cmd_morning))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler(["block", "unblock"], cmd_block))
+    app.add_handler(CallbackQueryHandler(on_settings, pattern=r"^set:(morning|notify)$"))
+    app.add_handler(CallbackQueryHandler(on_hw, pattern=r"^hw:\d+:\d+$"))
+    app.add_handler(CallbackQueryHandler(on_action, pattern=r"^act:\w+$"))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, on_file))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    log.info("Бот запущен. Админы: %s, лимит ИИ: %s/день, Canvas: %s", ADMINS or "—", DAILY_AI_LIMIT or "∞", canvas.CANVAS_URL)
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
