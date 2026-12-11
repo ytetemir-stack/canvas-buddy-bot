@@ -10,6 +10,8 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 
 ## What's new
 
+**v1.1.1 (11 Dec 2026):** GPA follows the Innotech method (A=4, B=3, C=2, D=1, F=0) and shows the 2.0 diploma and 3.0 ASU-transfer thresholds.
+
 **v1.1.0 (11 Dec 2026):** settings menu, exam timetable by group, GPA with real course credits, older overdue homework behind a button, direct AI help by default. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
@@ -21,7 +23,7 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 | 📊 Grades | Current score in every course, GPA estimate, latest graded work | no |
 | 🔔 New grade alerts | Background polling. The student gets a message when a grade appears or changes, including the teacher's comment | no |
 | ☀️ Morning plan | A daily digest at a time each student chooses (`/morning 07:30`) | no |
-| 🎓 GPA | Estimate from current course percentages on the Kazakhstan credit-system scale (A = 4.0 … F = 0). It uses the course's own letter grade when Canvas has one, and course credits can be set per student with `/credits` | no |
+| 🎓 GPA | Credit-weighted estimate the way Innotech calculates it: A = 4, B = 3, C = 2, D = 1, F = 0, GPA = Σ(points × credits) / Σ credits. It uses the course's own letter grade when Canvas has one and shows how far the student is from the 2.0 diploma minimum and the 3.0 needed to transfer to ASU | no |
 | 📝 Exams | Students pick their group (1–7) once; the bot shows that group's exam timetable (date, time, room, examiner) and flags exams today/tomorrow in the morning plan | no |
 | 🙋 Attendance | Attendance % per course, taken from Roll Call Attendance assignments | no |
 | 📚 Homework help | Pick an assignment; the bot pulls its description, rubric and due date from Canvas. It solves the task with you, writes and reviews code, makes a draft, explains the theory, or checks your solution (text, photo or PDF). Work overdue by more than a week is hidden behind a separate button | yes |

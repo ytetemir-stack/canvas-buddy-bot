@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.1 (2026-12-11)
+
+### Changed
+- **🎓 GPA uses the Innotech method**: A = 4, B = 3, C = 2, D = 1, F = 0 (percent cutoffs 90/80/70/60), GPA = Σ(points × credits) / Σ credits. `/gpa` now shows the 2.0 diploma minimum and the 3.0 needed to transfer to ASU, and how much is missing. Thresholds are configurable (`GPA_DIPLOMA`, `GPA_ASU`).
+
 ## v1.1.0 (2026-12-11)
 
 ### Added

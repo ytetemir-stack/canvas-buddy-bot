@@ -314,8 +314,12 @@ def sub_line(s: dict) -> str:
 
 
 # ---------------------------------------------------------------- GPA
-# Кредитная система РК: процент → буква → балл (GPA 4.0). Шкалу можно поменять в .env (GPA_SCALE).
-DEFAULT_SCALE = "95:A:4.0,90:A-:3.67,85:B+:3.33,80:B:3.0,75:B-:2.67,70:C+:2.33,65:C:2.0,60:C-:1.67,55:D+:1.33,50:D:1.0,0:F:0"
+# Шкала Innotech (как в ASU): A = 4.00, B = 3.00, C = 2.00, D = 1.00, F = 0.
+# GPA = сумма (балл × кредиты) / сумма кредитов. Процентные границы букв: 90/80/70/60 (стандарт ASU).
+# Шкалу можно поменять в .env (GPA_SCALE), например шкала РК с плюсами и минусами.
+DEFAULT_SCALE = "90:A:4.0,80:B:3.0,70:C:2.0,60:D:1.0,0:F:0"
+GPA_DIPLOMA = float(os.environ.get("GPA_DIPLOMA", "2.0"))   # минимум для диплома Innotech
+GPA_ASU = float(os.environ.get("GPA_ASU", "3.0"))           # минимум для перевода в ASU
 
 
 def _scale() -> list[tuple[float, str, float]]:
@@ -387,6 +391,8 @@ def gpa_rows(cs: list[dict], credits: dict) -> tuple[list[dict], float | None, b
             # если в курсе настроена буквенная шкала вуза — верим букве из Canvas
             canvas_letter = str(e.get("computed_current_grade") or "").strip().upper()
             by_letter = {l.upper(): (l, p) for _, l, p in SCALE}
+            if canvas_letter not in by_letter:
+                canvas_letter = canvas_letter.rstrip("+-")  # A- / B+ при шкале без плюсов и минусов
             if canvas_letter in by_letter:
                 row["letter"], row["points"] = by_letter[canvas_letter]
         rows.append(row)
@@ -394,6 +400,14 @@ def gpa_rows(cs: list[dict], credits: dict) -> tuple[list[dict], float | None, b
     total = sum(r["credits"] for r in counted)
     gpa = sum(r["points"] * r["credits"] for r in counted) / total if total else None
     return rows, gpa, has_credits
+
+
+def gpa_thresholds(gpa: float) -> str:
+    def line(limit: float, what: str) -> str:
+        if gpa >= limit:
+            return f"✅ {what}: нужно {limit:.1f}, у вас не ниже"
+        return f"⚠️ {what}: нужно {limit:.1f}, не хватает {limit - gpa:.2f}"
+    return line(GPA_DIPLOMA, "Диплом Innotech") + "\n" + line(GPA_ASU, "Перевод в ASU")
 
 
 async def gpa_text(tok: str, credits: dict) -> str:
@@ -411,10 +425,13 @@ async def gpa_text(tok: str, credits: dict) -> str:
         lines.append("\nПосчитать GPA пока не из чего: ни по одному курсу нет оценок.")
     else:
         lines.append(f"\n<b>GPA: {gpa:.2f}</b> из 4.00")
+        lines.append(gpa_thresholds(gpa))
     if not has_credits:
         lines.append("\n<i>Сейчас все курсы считаются с одинаковым весом. Чтобы считать по кредитам, задайте их, например:</i>\n"
                      "<code>/credits " + esc(rows[0]["key"] if rows else "MATH101") + " 5</code>\n"
                      "<i>(0 — не учитывать курс). Коды курсов покажет /credits.</i>")
+    lines.append("\n<i>Как считается: A = 4, B = 3, C = 2, D = 1, F = 0. Балл каждого курса умножается на его кредиты, "
+                 "всё складывается и делится на сумму кредитов.</i>")
     lines.append("<i>Это прогноз по текущим процентам в Canvas. Официальный GPA считает вуз по итоговым оценкам.</i>")
     return "\n".join(lines)
 
