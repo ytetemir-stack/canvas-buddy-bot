@@ -14,10 +14,23 @@ _lock = threading.Lock()
 _conn: sqlite3.Connection | None = None
 
 
+# Ключ шифрования токенов. Лучше держать его не в .env, а в отдельном файле, который
+# монтируется в контейнер только для чтения (Docker secret): так ключ не виден в `docker inspect`,
+# в /proc/*/environ и не попадает в копии .env и data/. SECRET_KEY в .env оставлен для совместимости.
+SECRET_KEY_FILE = Path(os.environ.get("SECRET_KEY_FILE", "/run/secrets/secret_key"))
+
+
+def _load_key() -> str:
+    if SECRET_KEY_FILE.is_file():
+        return SECRET_KEY_FILE.read_text(encoding="utf-8").strip()
+    return os.environ.get("SECRET_KEY", "").strip()
+
+
 def _fernet() -> Fernet:
-    key = os.environ.get("SECRET_KEY", "").strip()
+    key = _load_key()
+    os.environ.pop("SECRET_KEY", None)  # не держать копию ключа в окружении процесса
     if not key:
-        raise SystemExit("Не задан SECRET_KEY в .env. Сгенерировать: "
+        raise SystemExit(f"Не задан ключ шифрования: нет файла {SECRET_KEY_FILE} и SECRET_KEY в .env. Сгенерировать: "
                          "python3 -c \"import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())\"")
     return Fernet(key.encode())
 

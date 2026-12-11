@@ -52,13 +52,30 @@ Canvas Buddy — Telegram-бот для студентов, которые уч�
 2. В Canvas зайти в **Аккаунт → Настройки → «+ Новый маркер доступа»**.
 3. Прислать маркер боту. Бот проверит его, сохранит в зашифрованном виде и сразу удалит сообщение из чата. Чтобы отключиться и удалить свои данные, есть команда `/disconnect`.
 
+## Безопасность и модель угроз
+
+Бот работает в фоне (утренний план, оценки, напоминания), поэтому он должен уметь расшифровать токены студентов без их участия. Значит, ключ шифрования неизбежно находится на том же сервере, что и база. Шифрование защищает от утечки **файла базы** (копия, бэкап, скриншот), но не от того, кто получил полный доступ к серверу: такой человек может прочитать и базу, и ключ, и память процесса.
+
+| Угроза | Защищено? | Как |
+|---|---|---|
+| Секреты в репозитории | да | `.env`, `data/` и ключ в `.gitignore`, в истории GitHub их нет |
+| Утечка файла `bot.db` или копии `data/` | да | токены зашифрованы Fernet, ключ лежит отдельно от `data/` |
+| Ключ виден через `docker inspect`, `/proc/*/environ`, копии `.env` | да | ключ не в `.env`, а в файле `secrets/secret_key` (права 400, только пользователь бота), монтируется в контейнер как `/run/secrets/secret_key` только для чтения |
+| Уязвимость в коде бота | частично | контейнер без root, read-only, без capabilities, с лимитами; токен отправляется только на хост Canvas |
+| Подбор пароля SSH, сканеры | да | вход только по ключу, ufw (открыт только SSH), fail2ban, автообновления безопасности ([deploy/harden-server.sh](deploy/harden-server.sh)) |
+| Root-доступ к серверу (взлом или владелец) | **нет** | при такой архитектуре это невозможно; поэтому студентам советуем ставить токену срок до конца семестра и удалять его в Canvas при отключении |
+
+Полностью убрать доступ владельца сервера к токенам можно только через вход по Canvas OAuth (Developer Key от IT вуза): тогда токены короткоживущие и их можно отозвать централизованно. Это возможный следующий шаг.
+
 ## Запуск
 
 ```bash
-cp .env.example .env     # TELEGRAM_BOT_TOKEN, ANTHROPIC_API_KEY, SECRET_KEY, ADMIN_IDS
-python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())"   # → SECRET_KEY
+cp .env.example .env     # TELEGRAM_BOT_TOKEN, ANTHROPIC_API_KEY, ADMIN_IDS
+mkdir -m 700 secrets && python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())" > secrets/secret_key
+sudo chown 10001 secrets/secret_key && sudo chmod 400 secrets/secret_key   # ключ читает только пользователь бота
 docker build -t canvas-buddy .
-docker run -d --name canvas-buddy --restart unless-stopped --env-file .env -v "$PWD/data:/app/data" canvas-buddy
+docker run -d --name canvas-buddy --restart unless-stopped --env-file .env -v "$PWD/data:/app/data" \
+  -v "$PWD/secrets/secret_key:/run/secrets/secret_key:ro" canvas-buddy
 ```
 
 Все настройки с пояснениями лежат в [.env.example](.env.example): модель, дневной лимит ИИ, частота проверки оценок, шкала GPA.

@@ -75,13 +75,30 @@ How it works:
 - **Abuse protection.** Per-user rate limits with automatic temporary mute, limited `/connect` attempts, one AI request per user at a time and a global AI concurrency cap, size caps on AI input, and a registration cap. Tokens are only sent to the Canvas host over HTTPS. The container runs unprivileged and read-only with resource limits. `/privacy` explains what is stored.
 - **Cost control.** Everything except the tutor and the analysis runs without an LLM. AI requests have a daily limit per student (`DAILY_AI_LIMIT`). Tutor history is trimmed, and older images in the conversation are replaced with placeholders.
 
+## Security and threat model
+
+The bot works in the background (morning plan, grade alerts, reminders), so it has to decrypt students' tokens without them being online. That means the encryption key necessarily lives on the same server as the database. Encryption protects against a leak of the **database file** (a copy, a backup, a screenshot), not against someone with full access to the server: they can read the database, the key and the process memory.
+
+| Threat | Covered? | How |
+|---|---|---|
+| Secrets in the repository | yes | `.env`, `data/` and the key are git-ignored; none are in the history |
+| Leak of `bot.db` or a copy of `data/` | yes | tokens are Fernet-encrypted; the key is stored apart from `data/` |
+| Key exposed via `docker inspect`, `/proc/*/environ`, copies of `.env` | yes | the key is not in `.env` but in `secrets/secret_key` (mode 400, bot user only), mounted read-only as `/run/secrets/secret_key` |
+| A bug in the bot | partly | non-root, read-only container with no capabilities and resource limits; tokens are only sent to the Canvas host |
+| SSH brute force, scanners | yes | key-only SSH, ufw (SSH only), fail2ban, automatic security updates ([deploy/harden-server.sh](deploy/harden-server.sh)) |
+| Root access to the server (attacker or owner) | **no** | not possible with this design; students are advised to set a token expiry and revoke the token in Canvas when they disconnect |
+
+The only way to remove the server owner's access to tokens entirely is Canvas OAuth (a Developer Key issued by the university IT team): short-lived tokens that can be revoked centrally. That is a possible next step.
+
 ## Running it
 
 ```bash
-cp .env.example .env     # fill in TELEGRAM_BOT_TOKEN, ANTHROPIC_API_KEY, SECRET_KEY, ADMIN_IDS
-python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())"   # → SECRET_KEY
+cp .env.example .env     # fill in TELEGRAM_BOT_TOKEN, ANTHROPIC_API_KEY, ADMIN_IDS
+mkdir -m 700 secrets && python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())" > secrets/secret_key
+sudo chown 10001 secrets/secret_key && sudo chmod 400 secrets/secret_key   # readable by the bot user only
 docker build -t canvas-buddy .
-docker run -d --name canvas-buddy --restart unless-stopped --env-file .env -v "$PWD/data:/app/data" canvas-buddy
+docker run -d --name canvas-buddy --restart unless-stopped --env-file .env -v "$PWD/data:/app/data" \
+  -v "$PWD/secrets/secret_key:/run/secrets/secret_key:ro" canvas-buddy
 ```
 
 To use another university's Canvas, set `CANVAS_URL` in `.env`. All settings are documented in [.env.example](.env.example).

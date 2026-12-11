@@ -2,7 +2,8 @@
 # Обновление Canvas Buddy на сервере. Запускается из GitHub Actions после того, как новые файлы
 # скопированы в ~/study-bot/.incoming. Делает бэкап, пересобирает образ, пересоздаёт контейнер,
 # проверяет, что бот поднялся, а если нет — откатывает на прошлую версию.
-# .env и data/ не трогает.
+# data/ не трогает. Из .env один раз переносит SECRET_KEY в отдельный файл $APP/secrets/secret_key
+# (права только у пользователя бота), который монтируется в контейнер как /run/secrets/secret_key.
 set -euo pipefail
 
 APP="${APP:-$HOME/study-bot}"
@@ -13,6 +14,8 @@ RUN_ARGS="${RUN_ARGS:---restart unless-stopped --env-file $APP/.env -v $APP/data
 LIMITS="${LIMITS:---memory 512m --cpus 1 --pids-limit 200 --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL}"
 BOT_UID="${BOT_UID:-10001}"
 KEEP_BACKUPS="${KEEP_BACKUPS:-5}"
+SECRET_FILE="${SECRET_FILE:-$APP/secrets/secret_key}"
+MOVE_SECRET="${MOVE_SECRET:-1}"     # 0 — оставить SECRET_KEY в .env как раньше
 # Свои параметры (если контейнер запускался иначе) можно задать в ~/study-bot/deploy.conf
 [ -f "$APP/deploy.conf" ] && . "$APP/deploy.conf"
 
@@ -30,10 +33,42 @@ ls -1d "$HOME"/study-bot-backups/*/ 2>/dev/null | sort | head -n -"$KEEP_BACKUPS
 
 docker image inspect "$IMAGE:latest" >/dev/null 2>&1 && docker tag "$IMAGE:latest" "$IMAGE:prev"
 
+# Ключ шифрования токенов: файл вместо переменной окружения. Переменные из --env-file видны
+# в `docker inspect` любому, у кого есть доступ к Docker, и попадают во все копии .env.
+move_secret() {
+  [ "$MOVE_SECRET" = "1" ] || return 0
+  local key
+  key=$(grep -E '^SECRET_KEY=' "$APP/.env" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d " \r\"'" || true)
+  if [ -n "$key" ]; then
+    if [ -s "$SECRET_FILE" ] && [ "$(tr -d ' \r\n' < "$SECRET_FILE")" != "$key" ]; then
+      echo "⚠️ SECRET_KEY в .env и $SECRET_FILE разные — ничего не переношу, проверьте вручную"; return 0
+    fi
+    install -d -m 700 "$(dirname "$SECRET_FILE")"
+    ( umask 077; printf '%s\n' "$key" > "$SECRET_FILE.tmp" )
+    [ "$(tr -d ' \r\n' < "$SECRET_FILE.tmp")" = "$key" ] || { rm -f "$SECRET_FILE.tmp"; echo "Не удалось записать ключ"; exit 1; }
+    mv "$SECRET_FILE.tmp" "$SECRET_FILE"
+    sed -i 's/^SECRET_KEY=.*/# SECRET_KEY перенесён в secrets\/secret_key (см. deploy.sh)/' "$APP/.env"
+    echo "🔐 SECRET_KEY перенесён из .env в $SECRET_FILE"
+  fi
+  if [ -s "$SECRET_FILE" ]; then
+    chown "$BOT_UID:$BOT_UID" "$SECRET_FILE" && chmod 400 "$SECRET_FILE"
+  fi
+  # старые копии .env с ключом сводят перенос на нет — предупреждаем
+  local copies
+  copies=$(grep -rlE '^SECRET_KEY=.+' "$HOME"/study-bot-env-backup* "$HOME"/study-bot-backup* "$HOME"/study-bot-backups "$APP"/.env.* 2>/dev/null || true)
+  [ -z "$copies" ] || { echo "⚠️ Ключ ещё лежит в старых копиях .env, удалите их:"; echo "$copies"; }
+}
+
 run() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
+  local extra=""
+  if [ -s "$SECRET_FILE" ]; then
+    extra="-v $SECRET_FILE:/run/secrets/secret_key:ro"
+    # старый образ (до переноса) умеет читать ключ только из окружения
+    [ "${2:-}" = "legacy" ] && extra="-e SECRET_KEY=$(tr -d ' \r\n' < "$SECRET_FILE")"
+  fi
   # shellcheck disable=SC2086
-  docker run -d --name "$NAME" $RUN_ARGS $LIMITS "$1" >/dev/null
+  docker run -d --name "$NAME" $RUN_ARGS $extra $LIMITS "$1" >/dev/null
 }
 
 healthy() {
@@ -51,7 +86,7 @@ rollback() {
   echo "Откатываю на прошлую версию…"
   (cd "$BK" && cp -a ./* "$APP"/)
   # старый образ работал от root — без ограничений на пользователя
-  if docker image inspect "$IMAGE:prev" >/dev/null 2>&1; then LIMITS="--memory 512m --cpus 1"; run "$IMAGE:prev"; fi
+  if docker image inspect "$IMAGE:prev" >/dev/null 2>&1; then LIMITS="--memory 512m --cpus 1"; run "$IMAGE:prev" legacy; fi
   exit 1
 }
 
@@ -61,6 +96,7 @@ cd "$APP"
 mkdir -p "$APP/data" && chown -R "$BOT_UID:$BOT_UID" "$APP/data" && chmod 700 "$APP/data"
 chmod 600 "$APP/.env" 2>/dev/null || true
 docker build -q -t "$IMAGE:latest" . || rollback
+move_secret
 run "$IMAGE:latest" || rollback
 healthy || rollback
 
