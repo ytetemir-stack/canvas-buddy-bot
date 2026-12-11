@@ -398,10 +398,11 @@ def sub_line(s: dict) -> str:
 
 
 # ---------------------------------------------------------------- GPA
-# Шкала Innotech (как в ASU): A = 4.00, B = 3.00, C = 2.00, D = 1.00, F = 0.
-# GPA = сумма (балл × кредиты) / сумма кредитов. Процентные границы букв: 90/80/70/60 (стандарт ASU).
-# Шкалу можно поменять в .env (GPA_SCALE), например шкала РК с плюсами и минусами.
-DEFAULT_SCALE = "90:A:4.0,80:B:3.0,70:C:2.0,60:D:1.0,0:F:0"
+# Шкала Innotech из силлабуса (8. Grading policy): буквы с плюсами и минусами.
+# GPA = сумма (балл × кредиты) / сумма кредитов. Шкалу можно поменять в .env (GPA_SCALE).
+DEFAULT_SCALE = ("95:A:4.0,90:A-:3.67,85:B+:3.33,80:B:3.0,75:B-:2.67,70:C+:2.33,65:C:2.0,"
+                 "60:C-:1.67,55:D+:1.33,50:D-:1.0,30:FX:0.5,0:F:0")
+PASS_PCT = 50  # меньше 50% за семестр — FX/F (не сдано)
 GPA_DIPLOMA = float(os.environ.get("GPA_DIPLOMA", "2.0"))   # минимум для диплома Innotech
 GPA_ASU = float(os.environ.get("GPA_ASU", "3.0"))           # минимум для перевода в ASU
 
@@ -546,8 +547,11 @@ async def gpa_text(tok: str, credits: dict) -> str:
         lines.append("\n<i>Сейчас все курсы считаются с одинаковым весом. Чтобы считать по кредитам, задайте их, например:</i>\n"
                      "<code>/credits " + esc(rows[0]["key"] if rows else "MATH101") + " 5</code>\n"
                      "<i>(0 — не учитывать курс). Коды курсов покажет /credits.</i>")
-    lines.append("\n<i>Как считается: A = 4, B = 3, C = 2, D = 1, F = 0. Балл каждого курса умножается на его кредиты, "
-                 "всё складывается и делится на сумму кредитов.</i>")
+    lines.append("\n<i>Как считается (шкала Innotech): A 95–100 = 4.0, A- 90–94 = 3.67, B+ 85–89 = 3.33, "
+                 "B 80–84 = 3.0, B- 75–79 = 2.67, C+ 70–74 = 2.33, C 65–69 = 2.0, C- 60–64 = 1.67, "
+                 "D+ 55–59 = 1.33, D- 50–54 = 1.0, FX 30–49 = 0.5, F 0–29 = 0. Балл каждого курса умножается "
+                 "на его кредиты, всё складывается и делится на сумму кредитов.</i>")
+    lines.append("<i>F ставят и при пропусках больше 30% (посещаемость ниже 70%).</i>")
     lines.append("<i>Это прогноз по текущим процентам в Canvas. Официальный GPA считает вуз по итоговым оценкам.</i>")
     return "\n".join(lines)
 
@@ -873,6 +877,9 @@ def need_calc(groups: list[dict], weighted: bool) -> dict:
     return {"a": a, "b": b, "n_rem": n_rem}
 
 
+NEED_LETTERS = {"A", "A-", "B+", "B", "C+", "C", "D-"}  # главные пороги, чтобы список был коротким
+
+
 def need_text(course: dict, calc: dict) -> str:
     name = esc(course.get("name"))
     e = enrollment(course)
@@ -892,7 +899,7 @@ def need_text(course: dict, calc: dict) -> str:
     lines.append(f"Итог будет от <b>{a * 100:.0f}%</b> (если больше ничего не сдать) до <b>{(a + b) * 100:.0f}%</b> (если всё на 100%).\n")
     lines.append("<b>Нужно в среднем по оставшимся работам:</b>")
     for lo, letter, _pts in SCALE:
-        if lo <= 0:
+        if lo < PASS_PCT or (len(SCALE) > 6 and letter not in NEED_LETTERS):
             continue
         x = (lo / 100 - a) / b
         if x <= 0:
@@ -901,7 +908,7 @@ def need_text(course: dict, calc: dict) -> str:
             res = "❌ уже не получится"
         else:
             res = f"<b>{x * 100:.0f}%</b>"
-        lines.append(f"• {letter} (от {lo:g}%): {res}")
+        lines.append(f"• {letter} (от {lo:g}%){' — минимум, чтобы сдать' if lo == PASS_PCT else ''}: {res}")
     lines.append("\n<i>Считаю по весам заданий в Canvas. Если преподаватель добавит новые задания или поменяет веса, "
                  "расчёт изменится.</i>")
     return "\n".join(lines)

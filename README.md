@@ -33,7 +33,7 @@ Full history: [CHANGELOG.md](CHANGELOG.md) · [Releases](https://github.com/ytet
 | 📊 Grades | Current score in every course, GPA estimate, latest graded work | no |
 | 🔔 New grade alerts | Background polling. The student gets a message when a grade appears or changes, including the teacher's comment | no |
 | ☀️ Morning plan | A daily digest at a time each student chooses (`/morning 07:30`) | no |
-| 🎓 GPA | Credit-weighted estimate the way Innotech calculates it: A = 4, B = 3, C = 2, D = 1, F = 0, GPA = Σ(points × credits) / Σ credits. It uses the course's own letter grade when Canvas has one and shows how far the student is from the 2.0 diploma minimum and the 3.0 needed to transfer to ASU | no |
+| 🎓 GPA | Credit-weighted estimate the way Innotech calculates it: the syllabus scale with pluses and minuses (A 95+ = 4.0, A- 90+ = 3.67, B+ 85+ = 3.33 … D- 50+ = 1.0, FX 30+ = 0.5, F = 0), GPA = Σ(points × credits) / Σ credits. It uses the course's own letter grade when Canvas has one and shows how far the student is from the 2.0 diploma minimum and the 3.0 needed to transfer to ASU | no |
 | 🗓 Calendar | Official academic calendar and national holidays; Add/Drop/Withdrawal deadlines, assessment windows, breaks and holidays show up in the morning plan | no |
 | 👩‍🏫 Teachers | The student's group teachers by subject with their emails | no |
 | 💡 Suggest an idea | Students send ideas and bug reports; they reach the admin in Telegram, who can answer with `/reply` | no |
