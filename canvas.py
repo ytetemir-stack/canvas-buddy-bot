@@ -239,6 +239,13 @@ async def my_submission(tok: str, course_id: int, assignment_id: int) -> dict:
     return await get(tok, f"/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/self")
 
 
+async def course_assignments(tok: str, course_id: int) -> list[dict]:
+    """Все задания курса (как во вкладке «Задания»/«Оценки»), с моей сдачей. Включая задания без срока."""
+    return await get(tok, f"/api/v1/courses/{course_id}/assignments", {
+        "include[]": ["submission"], "order_by": "due_at", "per_page": 100,
+    }, max_pages=5)
+
+
 async def course_page(tok: str, course_id: int, url: str) -> dict:
     return await get(tok, f"/api/v1/courses/{course_id}/pages/{url}")
 

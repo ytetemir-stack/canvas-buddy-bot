@@ -1932,10 +1932,58 @@ async def cmd_hw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     rows = [[InlineKeyboardButton(label[:60], callback_data=f"hw:{it['course_id']}:{aid}")]
             for _, label, it, aid in shown + upcoming[:29 - len(shown)]]
     rows.append([InlineKeyboardButton(f"📂 Просроченные больше {OVERDUE_DAYS} дн.", callback_data="hwold")])
+    rows.append([InlineKeyboardButton("📚 Все задания по предмету", callback_data="hwc:list")])
     head = "Выберите задание:" if len(rows) > 1 else "Заданий на ближайшие 3 недели нет. Можно просто задать вопрос текстом."
     if overdue:
         head = f"❗ Просрочено и не сдано за последние {OVERDUE_DAYS} дн.: {len(overdue)}, они сверху.\n\nВыберите задание:"
     await update.effective_message.reply_text(head, reply_markup=InlineKeyboardMarkup(rows))
+
+
+def assignment_label(a: dict, now: datetime) -> tuple[int, str]:
+    """(порядок, подпись кнопки) для задания из списка курса."""
+    sub = a.get("submission") or {}
+    due = canvas.parse_dt(a.get("due_at"))
+    done = bool(sub.get("submitted_at") or sub.get("workflow_state") == "graded" or sub.get("excused"))
+    name = a.get("name") or "без названия"
+    if done:
+        mark = "✅ "
+    elif due and due < now:
+        mark = "❗ "
+    else:
+        mark = ""
+    when = fmt_when(local(due)) if due else "без срока"
+    order = 0 if (due and due >= now) else (1 if not due else 2)
+    return order, f"{mark}{when} · {name}"
+
+
+@guard
+async def on_hw_course(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """«📚 Все задания по предмету»: полный список заданий курса, включая задания без срока и дальние."""
+    q = update.callback_query
+    await q.answer()
+    val = q.data.split(":")[1]
+    tok = T(ctx)
+    if val == "list":
+        await q.message.reply_text("📚 Задания какого предмета показать?", reply_markup=await courses_picker(tok, "hwc"))
+        return
+    cid = int(val)
+    items = [a for a in await canvas.course_assignments(tok, cid) if a.get("published", True)]
+    if not items:
+        await q.message.reply_text("В этом курсе нет опубликованных заданий.")
+        return
+    now = datetime.now(TZ)
+    labeled = []
+    for a in items:
+        order, label = assignment_label(a, now)
+        due = canvas.parse_dt(a.get("due_at"))
+        # сначала ближайшие будущие, потом без срока, потом прошедшие (свежие сверху)
+        key = (order, (due.timestamp() if due else 0) * (-1 if order == 2 else 1))
+        labeled.append((key, label, a))
+    labeled.sort(key=lambda x: x[0])
+    rows = [[InlineKeyboardButton(label[:60], callback_data=f"hw:{cid}:{a['id']}")] for _, label, a in labeled[:40]]
+    more = f"\nПоказаны первые 40 из {len(labeled)}." if len(labeled) > 40 else ""
+    await q.message.reply_text(f"📚 Все задания курса ({len(labeled)}): сначала ближайшие, потом без срока, потом прошедшие. "
+                               f"✅ сдано, ❗ просрочено.{more}", reply_markup=InlineKeyboardMarkup(rows))
 
 
 def hw_aid(it: dict):
@@ -2336,6 +2384,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["files", "materials"], cmd_files))
     app.add_handler(CallbackQueryHandler(on_files, pattern=r"^mat:(list|[cnf]:\d+)$"))
     app.add_handler(CallbackQueryHandler(on_submit, pattern=r"^sub:(start|yes|no)$"))
+    app.add_handler(CallbackQueryHandler(on_hw_course, pattern=r"^hwc:(list|\d+)$"))
     app.add_handler(CallbackQueryHandler(on_group_teachers, pattern=r"^grpt:\d$"))
     app.add_handler(CommandHandler(["idea", "feedback"], cmd_idea))
     app.add_handler(CallbackQueryHandler(on_idea_cancel, pattern=r"^idea:cancel$"))
