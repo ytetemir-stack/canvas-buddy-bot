@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.3.2 (2026-12-11)
+
+### Security
+- The token encryption key moved out of `.env` into `secrets/secret_key` (mode 400, bot user only), mounted read-only into the container as `/run/secrets/secret_key`. It no longer shows up in `docker inspect`, the process environment or copies of `.env`, and is removed from the bot's environment after loading. `deploy.sh` migrates an existing key automatically and warns about old `.env` backups that still contain it. `SECRET_KEY` in `.env` still works as a fallback.
+- `deploy/harden-server.sh`: key-only SSH, ufw with only SSH open, fail2ban and automatic security updates, with a confirmation before each step.
+- README: honest threat model (what encryption at rest does and does not protect against).
+
 ## v1.3.1 (2026-12-11)
 
 ### Security
