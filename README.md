@@ -12,6 +12,8 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 
 ## What's new
 
+**v1.3.3 (11 Dec 2026):** GPA on the official Innotech syllabus scale (A 95+ = 4.0, A- 3.67, B+ 3.33 … D- 1.0, FX 0.5), "All assignments by subject" in Homework, attendance warning at 70%.
+
 **v1.3.2 (11 Dec 2026):** the token encryption key lives in a read-only secret file instead of `.env`, a server hardening script, a threat model in this README, CI on every push, and a GPA fix for courses that Canvas lists without a code.
 
 **v1.3.1 (11 Dec 2026):** flood protection, limits on `/connect` and AI requests, Canvas tokens sent only to the university's host, `/privacy`, and a locked-down container.

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.3.3 (2026-12-11)
 
 ### Changed
 - **GPA uses the official Innotech grading scale** from the syllabus (8. Grading policy): A 95–100 = 4.0, A- 90–94 = 3.67, B+ 85–89 = 3.33, B 80–84 = 3.0, B- 75–79 = 2.67, C+ 70–74 = 2.33, C 65–69 = 2.0, C- 60–64 = 1.67, D+ 55–59 = 1.33, D- 50–54 = 1.0, FX 30–49 = 0.5, F 0–29 = 0. Previously it used plain letters with 90/80/70/60 boundaries. `/need` shows the main thresholds, with 50% marked as the minimum to pass.
