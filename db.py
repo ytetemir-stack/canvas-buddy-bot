@@ -61,6 +61,16 @@ def init() -> None:
         _conn.execute("ALTER TABLE users ADD COLUMN group_no INTEGER")
     if "ai_mode_until" not in cols:
         _conn.execute("ALTER TABLE users ADD COLUMN ai_mode_until TEXT")
+    for col, ddl in {
+        "remind_hours": "TEXT DEFAULT '2'",          # за сколько часов напоминать о дедлайне: '2', '24,2', '' = выкл
+        "seen_reminders": "TEXT DEFAULT '{}'",       # уже отправленные напоминания: {"assignment:id|часы": due}
+        "notify_announce": "INTEGER DEFAULT 1",      # объявления курсов и сообщения преподавателей
+        "seen_announce": "TEXT DEFAULT '{}'",
+        "announce_initialized": "INTEGER DEFAULT 0",
+        "weekly": "INTEGER DEFAULT 1",               # итог недели в воскресенье вечером
+    }.items():
+        if col not in cols:
+            _conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
     _conn.commit()
 
 
@@ -105,18 +115,20 @@ def token(user: dict) -> str | None:
 
 def set_token(tg_id: int, tok: str, canvas_name: str) -> None:
     enc = FERNET.encrypt(tok.encode()).decode()
-    _exec("UPDATE users SET canvas_token=?, canvas_name=?, token_ok=1, seen_grades='{}', grades_initialized=0 "
+    _exec("UPDATE users SET canvas_token=?, canvas_name=?, token_ok=1, seen_grades='{}', grades_initialized=0, "
+          "seen_announce='{}', announce_initialized=0, seen_reminders='{}' "
           "WHERE tg_id=?", (enc, canvas_name, tg_id))
 
 
 def forget(tg_id: int) -> None:
     """Удалить всё о пользователе, кроме записи о блокировке и счётчика ИИ."""
     _exec("UPDATE users SET canvas_token=NULL, canvas_name=NULL, credits='{}', seen_grades='{}', "
-          "grades_initialized=0 WHERE tg_id=?", (tg_id,))
+          "grades_initialized=0, seen_announce='{}', announce_initialized=0, seen_reminders='{}' WHERE tg_id=?", (tg_id,))
 
 
 def set_field(tg_id: int, field: str, value) -> None:
-    assert field in {"token_ok", "morning", "notify_grades", "blocked", "grades_initialized", "group_no", "ai_mode_until"}
+    assert field in {"token_ok", "morning", "notify_grades", "blocked", "grades_initialized", "group_no", "ai_mode_until",
+                     "remind_hours", "notify_announce", "announce_initialized", "weekly"}
     _exec(f"UPDATE users SET {field}=? WHERE tg_id=?", (value, tg_id))
 
 
@@ -128,7 +140,7 @@ def get_json(user: dict, field: str) -> dict:
 
 
 def set_json(tg_id: int, field: str, value: dict) -> None:
-    assert field in {"credits", "seen_grades"}
+    assert field in {"credits", "seen_grades", "seen_reminders", "seen_announce"}
     _exec(f"UPDATE users SET {field}=? WHERE tg_id=?", (json.dumps(value, ensure_ascii=False), tg_id))
 
 

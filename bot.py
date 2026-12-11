@@ -546,6 +546,9 @@ async def _for_user(app: Application, user: dict, job) -> None:
         log.info("Пользователь %s заблокировал бота — отключаю уведомления", user["tg_id"])
         db.set_field(user["tg_id"], "notify_grades", 0)
         db.set_field(user["tg_id"], "morning", "")
+        db.set_field(user["tg_id"], "remind_hours", "")
+        db.set_field(user["tg_id"], "notify_announce", 0)
+        db.set_field(user["tg_id"], "weekly", 0)
     except Exception as e:
         log.warning("Фоновая задача для %s: %s", user["tg_id"], e)
 
@@ -582,6 +585,296 @@ async def morning_loop(app: Application) -> None:
         users = [u for u in db.all_connected() if (u.get("morning") or "") == hhmm]
         for u in users:
             await _for_user(app, u, send_morning)
+        if datetime.now(TZ).weekday() == 6 and hhmm == WEEKLY_TIME:
+            for u in db.all_connected():
+                if u.get("weekly", 1):
+                    await _for_user(app, u, send_weekly)
+
+
+# ================================================================ напоминания о дедлайнах
+
+REMIND_EVERY = int(os.environ.get("REMIND_MINUTES", "10"))  # как часто проверять дедлайны и объявления
+REMIND_CHOICES = [1, 2, 3, 6, 12, 24, 48]
+WEEKLY_TIME = os.environ.get("WEEKLY_TIME", "19:00")  # итог недели: воскресенье, в это время
+
+
+def remind_hours(user: dict) -> list[int]:
+    raw = user.get("remind_hours")
+    if raw is None:
+        raw = "2"
+    return sorted({int(x) for x in re.findall(r"\d+", raw) if 0 < int(x) <= 168})
+
+
+def fmt_left(hours: float) -> str:
+    mins = max(1, int(round(hours * 60)))
+    h, m = divmod(mins, 60)
+    if h >= 24:
+        d, h = divmod(h, 24)
+        return f"{d} {days_word(d)}" + (f" {h} ч" if h else "")
+    if h and m:
+        return f"{h} ч {m} мин"
+    return f"{h} ч" if h else f"{m} мин"
+
+
+async def check_reminders(app: Application, user: dict) -> int:
+    hours = remind_hours(user)
+    tok = db.token(user)
+    if not hours or not tok:
+        return 0
+    now = datetime.now(TZ)
+    items = await canvas.planner(tok, now, now + timedelta(hours=max(hours) + 1))
+    seen = db.get_json(user, "seen_reminders")
+    due_list = []
+    for it in items:
+        if not needs_work(it):
+            continue
+        p = it.get("plannable") or {}
+        due = canvas.parse_dt(p.get("due_at") or it.get("plannable_date"))
+        if not due or due <= now:
+            continue
+        left = (due - now).total_seconds() / 3600
+        hs = [h for h in hours if left <= h]
+        if not hs:
+            continue
+        base = f"{it.get('plannable_type')}:{it.get('plannable_id')}|{due.isoformat()}"
+        if f"{base}|{min(hs)}" in seen:
+            continue
+        for h in hs:  # более ранние пороги уже не нужны
+            seen[f"{base}|{h}"] = due.isoformat()
+        due_list.append((left, it))
+    # чистим старые записи
+    seen = {k: v for k, v in seen.items() if (canvas.parse_dt(v) or now) > now - timedelta(days=2)}
+    db.set_json(user["tg_id"], "seen_reminders", seen)
+    if not due_list:
+        return 0
+    due_list.sort(key=lambda x: x[0])
+    lines = ["<b>⏰ Скоро дедлайн</b>"]
+    for left, it in due_list:
+        lines.append(f"⌛ осталось <b>{fmt_left(left)}</b>\n" + item_line(it))
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Когда напоминать", callback_data="set:rem")]])
+    await send(app.bot, user["tg_id"], "\n".join(lines), reply_markup=kb)
+    return len(due_list)
+
+
+# ================================================================ объявления и сообщения преподавателей
+
+async def check_announcements(app: Application, user: dict) -> int:
+    tok = db.token(user)
+    if not tok or not user.get("notify_announce"):
+        return 0
+    first = not user.get("announce_initialized")
+    seen = db.get_json(user, "seen_announce")
+    now = datetime.now(TZ)
+    cs = await canvas.courses(tok)
+    names = {f"course_{c['id']}": c.get("name") for c in cs}
+    anns = await canvas.announcements(tok, [c["id"] for c in cs], now - timedelta(days=14))
+    convs = await canvas.conversations(tok)
+    new_anns, new_convs, keep = [], [], {}
+    for a in anns:
+        k = f"a{a['id']}"
+        keep[k] = a.get("posted_at") or ""
+        if k not in seen and not first:
+            new_anns.append(a)
+    for c in convs:
+        k = f"c{c['id']}"
+        v = c.get("last_message_at") or ""
+        keep[k] = v
+        if not first and seen.get(k) != v and c.get("workflow_state") == "unread":
+            new_convs.append(c)
+    db.set_json(user["tg_id"], "seen_announce", keep)
+    db.set_field(user["tg_id"], "announce_initialized", 1)
+    for a in sorted(new_anns, key=lambda a: a.get("posted_at") or "")[:5]:
+        body = canvas.html_to_text(a.get("message"))
+        if len(body) > 900:
+            body = body[:900].rsplit(" ", 1)[0] + "…"
+        url = a.get("html_url") or ""
+        author = (a.get("author") or {}).get("display_name") or a.get("user_name") or ""
+        text = (f"📢 <b>Объявление</b> · {esc(names.get(a.get('context_code'), ''))}\n"
+                f"<b>{esc(a.get('title'))}</b>" + (f"\n<i>{esc(author)}</i>" if author else "") + f"\n\n{esc(body)}")
+        if url:
+            text += f'\n\n<a href="{esc(url)}">Открыть в Canvas</a>'
+        await send(app.bot, user["tg_id"], text)
+    for c in new_convs[:5]:
+        who = ", ".join(p.get("name", "") for p in (c.get("participants") or [])
+                        if p.get("name") and p.get("name") != user.get("canvas_name"))
+        msg = (c.get("last_message") or "").strip()
+        if len(msg) > 700:
+            msg = msg[:700] + "…"
+        text = (f"✉️ <b>Сообщение в Canvas</b>" + (f" от {esc(who)}" if who else "")
+                + (f" · {esc(c.get('context_name'))}" if c.get("context_name") else "")
+                + f"\n<b>{esc(c.get('subject') or 'без темы')}</b>\n\n{esc(msg)}"
+                + f'\n\n<a href="{canvas.CANVAS_URL}/conversations">Ответить в Canvas</a>')
+        await send(app.bot, user["tg_id"], text)
+    return len(new_anns) + len(new_convs)
+
+
+async def fast_jobs(app: Application, user: dict) -> None:
+    await check_reminders(app, user)
+    await check_announcements(app, db.get(user["tg_id"]) or user)
+
+
+async def fast_loop(app: Application) -> None:
+    """Каждые REMIND_EVERY минут: напоминания о дедлайнах, объявления и сообщения."""
+    await asyncio.sleep(30)
+    sem = asyncio.Semaphore(4)
+
+    async def one(user):
+        async with sem:
+            await _for_user(app, user, fast_jobs)
+
+    while True:
+        await asyncio.gather(*(one(u) for u in db.all_connected()))
+        await asyncio.sleep(REMIND_EVERY * 60)
+
+
+# ================================================================ сколько нужно набрать
+
+def need_calc(groups: list[dict], weighted: bool) -> dict:
+    """Итог курса как функция среднего результата x (0..1) по ещё не оценённым работам: final = a + b·x (в долях)."""
+    parts = []
+    for g in groups:
+        earned = graded = rem = 0.0
+        n_rem = 0
+        for a in g.get("assignments") or []:
+            pts = a.get("points_possible") or 0
+            if pts <= 0 or a.get("omit_from_final_grade") or a.get("published") is False:
+                continue
+            s = a.get("submission") or {}
+            if s.get("excused"):
+                continue
+            if s.get("score") is not None and s.get("workflow_state") == "graded":
+                earned += s["score"]
+                graded += pts
+            else:
+                rem += pts
+                n_rem += 1
+        tot = graded + rem
+        if tot > 0:
+            parts.append({"w": g.get("group_weight") or 0, "earned": earned, "graded": graded, "rem": rem,
+                          "tot": tot, "n_rem": n_rem})
+    if not parts:
+        return {"a": None, "b": 0, "n_rem": 0}
+    n_rem = sum(p["n_rem"] for p in parts)
+    if weighted and sum(p["w"] for p in parts) > 0:
+        w = sum(p["w"] for p in parts)
+        a = sum(p["w"] * p["earned"] / p["tot"] for p in parts) / w
+        b = sum(p["w"] * p["rem"] / p["tot"] for p in parts) / w
+    else:
+        tot = sum(p["tot"] for p in parts)
+        a = sum(p["earned"] for p in parts) / tot
+        b = sum(p["rem"] for p in parts) / tot
+    return {"a": a, "b": b, "n_rem": n_rem}
+
+
+def need_text(course: dict, calc: dict) -> str:
+    name = esc(course.get("name"))
+    e = enrollment(course)
+    cur = e.get("computed_current_score")
+    lines = [f"<b>🎯 {name}</b>"]
+    if cur is not None:
+        letter, _ = to_letter(cur)
+        lines.append(f"Сейчас: <b>{cur:g}% → {letter}</b> (по уже оценённым работам)")
+    if calc["a"] is None:
+        lines.append("\nВ курсе пока нет заданий с баллами, посчитать нечего.")
+        return "\n".join(lines)
+    a, b = calc["a"], calc["b"]
+    if b <= 0.0001:
+        lines.append(f"\nВсе задания уже оценены, итог: <b>{a * 100:.1f}%</b>.")
+        return "\n".join(lines)
+    lines.append(f"Осталось оценить: {calc['n_rem']} раб., это {b * 100:.0f}% итоговой оценки.")
+    lines.append(f"Итог будет от <b>{a * 100:.0f}%</b> (если больше ничего не сдать) до <b>{(a + b) * 100:.0f}%</b> (если всё на 100%).\n")
+    lines.append("<b>Нужно в среднем по оставшимся работам:</b>")
+    for lo, letter, _pts in SCALE:
+        if lo <= 0:
+            continue
+        x = (lo / 100 - a) / b
+        if x <= 0:
+            res = "✅ уже обеспечено"
+        elif x > 1:
+            res = "❌ уже не получится"
+        else:
+            res = f"<b>{x * 100:.0f}%</b>"
+        lines.append(f"• {letter} (от {lo:g}%): {res}")
+    lines.append("\n<i>Считаю по весам заданий в Canvas. Если преподаватель добавит новые задания или поменяет веса, "
+                 "расчёт изменится.</i>")
+    return "\n".join(lines)
+
+
+def need_courses_kb(cs: list[dict]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton((c.get("name") or "")[:60], callback_data=f"need:{c['id']}")]
+                                 for c in cs[:20]])
+
+
+@guard
+async def cmd_need(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    cs = await canvas.courses(T(ctx))
+    if not cs:
+        await update.effective_message.reply_text("Активных курсов не нашёл.")
+        return
+    await update.effective_message.reply_text("🎯 По какому курсу посчитать, сколько нужно набрать на A/B/C?",
+                                              reply_markup=need_courses_kb(cs))
+
+
+@guard
+async def on_need(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    val = q.data.split(":")[1]
+    tok = T(ctx)
+    if val == "list":
+        cs = await canvas.courses(tok)
+        await q.message.reply_text("🎯 По какому курсу посчитать?", reply_markup=need_courses_kb(cs))
+        return
+    cid = int(val)
+    await typing(ctx, update.effective_chat.id)
+    course, groups = await asyncio.gather(canvas.course(tok, cid), canvas.assignment_groups(tok, cid))
+    calc = need_calc(groups, bool(course.get("apply_assignment_group_weights")))
+    await send(ctx.bot, update.effective_chat.id, need_text(course, calc),
+               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎯 Другой курс", callback_data="need:list")]]))
+
+
+# ================================================================ итог недели
+
+async def weekly_text(tok: str, user: dict) -> str:
+    now = datetime.now(TZ)
+    week_ago = now - timedelta(days=7)
+    (cs, subs), items = await asyncio.gather(all_graded(tok), canvas.planner(tok, week_ago, now + timedelta(days=8)))
+
+    def when(it):
+        p = it.get("plannable") or {}
+        return local(canvas.parse_dt(p.get("due_at") or p.get("todo_date") or it.get("plannable_date")))
+
+    new_grades = [s for s in subs if (canvas.parse_dt(s.get("graded_at")) or week_ago) > week_ago]
+    missed = [i for i in items if when(i) and week_ago <= when(i) < now and needs_work(i)]
+    upcoming = sorted([i for i in items if when(i) and now <= when(i) and needs_work(i)], key=when)
+    lines = [f"<b>🗓 Итог недели</b> · {week_ago:%d.%m}–{now:%d.%m}"]
+    lines.append(f"\n<b>📊 Новые оценки ({len(new_grades)})</b>")
+    lines += [sub_line(s) for s in new_grades[:10]] or ["За неделю новых оценок не было."]
+    _, gpa, _ = gpa_rows(cs, db.get_json(user, "credits"))
+    if gpa is not None:
+        lines.append(f"Прогноз GPA: <b>{gpa:.2f}</b>")
+    if missed:
+        lines.append(f"\n<b>❗ Не сдано на этой неделе ({len(missed)})</b>")
+        lines += [item_line(i) for i in missed[:8]]
+    lines.append(f"\n<b>⏰ Следующая неделя</b> (заданий: {len(upcoming)})")
+    lines += [item_line(i) for i in upcoming[:12]] or ["Дедлайнов нет 🎉"]
+    today = now.date()
+    cal = [e for e in academic.EVENTS if today < e["start"] <= today + timedelta(days=7)]
+    group = user.get("group_no")
+    ex = [e for e in (exams.for_group(group) if group else []) if today < e["date"] <= today + timedelta(days=7)]
+    if cal or ex:
+        lines.append("\n<b>📌 На следующей неделе</b>")
+        lines += [f"{academic.ICON[e['kind']]} {academic.fmt_range(e)} — {esc(e['title'])}" for e in cal]
+        lines += [f"📝 {e['date']:%d.%m} {e['start']} — экзамен: {esc(e['subject'])}, {esc(e['room'])}" for e in ex]
+    lines.append("\nУдачной недели! 💪")
+    return "\n".join(lines)
+
+
+async def send_weekly(app: Application, user: dict) -> None:
+    tok = db.token(user)
+    if tok:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔕 Не присылать итог недели", callback_data="set:woff")]])
+        await send(app.bot, user["tg_id"], await weekly_text(tok, user), reply_markup=kb)
 
 
 # ================================================================ экзамены
@@ -766,6 +1059,7 @@ HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
 {BTN_DL} /deadlines — все дедлайны на 2 недели (/deadlines 30 — на 30 дней)
 {BTN_GRADES} /grades — оценки по курсам и последние оценённые работы
 {BTN_GPA} /gpa — прогноз GPA по текущим процентам (кредиты курсов: /credits)
+🎯 /need — сколько нужно набрать по оставшимся работам, чтобы выйти на A/B/C
 {BTN_ATT} /attendance — посещаемость, если преподаватели ведут её в Canvas
 {BTN_HW} /hw — выбрать задание и разобрать его с репетитором
 {BTN_EX} /exams — расписание экзаменов вашей группы
@@ -888,6 +1182,25 @@ async def on_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 MORNING_TIMES = ["07:00", "07:30", "08:00", "08:30", "09:00"]
 
 
+def remind_label(user: dict) -> str:
+    hs = remind_hours(user)
+    return ("за " + ", ".join(f"{h} ч" for h in sorted(hs, reverse=True)) + " до срока") if hs else "выключены"
+
+
+def remind_view(user: dict) -> tuple[str, InlineKeyboardMarkup]:
+    hs = remind_hours(user)
+    text = ("<b>⏰ Напоминания о дедлайнах</b>\n\n"
+            f"Сейчас: <b>{remind_label(user)}</b>\n\n"
+            "Выберите, за сколько часов до срока напомнить. Можно отметить несколько вариантов, например за сутки и за 2 часа. "
+            "Напоминаю только о том, что ещё не сдано.")
+    b = [InlineKeyboardButton(("✅ " if h in hs else "") + (f"{h} ч" if h < 24 else f"{h // 24} сут"),
+                              callback_data=f"set:rh{h}") for h in REMIND_CHOICES]
+    rows = [b[:4], b[4:],
+            [InlineKeyboardButton("🔕 Не напоминать", callback_data="set:rhoff")],
+            [InlineKeyboardButton("⬅️ Назад к настройкам", callback_data="set:back")]]
+    return text, InlineKeyboardMarkup(rows)
+
+
 def settings_view(user: dict) -> tuple[str, InlineKeyboardMarkup]:
     m = user.get("morning") or ""
     notify = bool(user.get("notify_grades"))
@@ -898,6 +1211,9 @@ def settings_view(user: dict) -> tuple[str, InlineKeyboardMarkup]:
     text = ("<b>⚙️ Настройки</b>\n\n"
             f"☀️ Утренний план: <b>{'каждый день в ' + esc(m) if m else 'выключен'}</b>\n"
             f"🔔 Уведомления о новых оценках: <b>{'включены' if notify else 'выключены'}</b>\n"
+            f"⏰ Напоминания о дедлайнах: <b>{remind_label(user)}</b>\n"
+            f"📢 Объявления и сообщения преподавателей: <b>{'присылаю' if user.get('notify_announce', 1) else 'выключены'}</b>\n"
+            f"🗓 Итог недели (воскресенье, {WEEKLY_TIME}): <b>{'включён' if user.get('weekly', 1) else 'выключен'}</b>\n"
             f"👥 Группа: <b>{str(user['group_no']) + '-я' if user.get('group_no') else 'не выбрана'}</b>\n"
             f"🎓 Canvas: <b>{'подключён — ' + esc(user.get('canvas_name') or '') if connected else 'не подключён'}</b>\n"
             f"🧠 Вопросы к ИИ: <b>{limit}</b>\n"
@@ -910,6 +1226,11 @@ def settings_view(user: dict) -> tuple[str, InlineKeyboardMarkup]:
         times[:3], times[3:],
         [InlineKeyboardButton("🔕 Выключить уведомления об оценках" if notify else "🔔 Включить уведомления об оценках",
                               callback_data="set:notify")],
+        [InlineKeyboardButton("⏰ Когда напоминать о дедлайнах", callback_data="set:rem")],
+        [InlineKeyboardButton("🔕 Выключить объявления" if user.get("notify_announce", 1) else "📢 Включить объявления и сообщения",
+                              callback_data="set:ann")],
+        [InlineKeyboardButton("🔕 Выключить итог недели" if user.get("weekly", 1) else "🗓 Включить итог недели",
+                              callback_data="set:week")],
     ] + ([[InlineKeyboardButton("⛔ Выключить режим «ИИ разрешён»" if ai_mode_left(user) else "🟢 Преподаватель разрешил ИИ",
                                 callback_data="ai:off" if ai_mode_left(user) else "set:ai")]] if tutor.MODE != "direct" else []) + [
         [InlineKeyboardButton("👥 Сменить группу" if user.get("group_no") else "👥 Выбрать группу", callback_data="grp:ask")],
@@ -945,6 +1266,37 @@ async def on_settings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer(f"План будет в {action[1:]}")
     elif action == "notify":
         db.set_field(uid, "notify_grades", 0 if user.get("notify_grades") else 1)
+        await q.answer()
+    elif action in ("rem", "rhoff") or (action.startswith("rh") and action[2:].isdigit()):
+        if action == "rhoff":
+            db.set_field(uid, "remind_hours", "")
+        elif action != "rem":
+            h = int(action[2:])
+            hs = set(remind_hours(user))
+            hs ^= {h}
+            db.set_field(uid, "remind_hours", ",".join(str(x) for x in sorted(hs)))
+        await q.answer()
+        text, kb = remind_view(db.get(uid))
+        try:
+            if action == "rem" and q.message and "Скоро дедлайн" in (q.message.text or ""):
+                await send(ctx.bot, uid, text, reply_markup=kb)
+            else:
+                await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        except BadRequest:
+            pass
+        return
+    elif action == "ann":
+        db.set_field(uid, "notify_announce", 0 if user.get("notify_announce", 1) else 1)
+        await q.answer()
+    elif action == "week":
+        db.set_field(uid, "weekly", 0 if user.get("weekly", 1) else 1)
+        await q.answer()
+    elif action == "woff":  # кнопка под итогом недели
+        db.set_field(uid, "weekly", 0)
+        await q.answer("Итог недели выключен")
+        await q.edit_message_reply_markup(InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Настройки", callback_data="set:open")]]))
+        return
+    elif action == "back":
         await q.answer()
     elif action == "conn":
         await q.answer()
@@ -1046,7 +1398,8 @@ async def cmd_deadlines(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard
 async def cmd_grades(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await typing(ctx, update.effective_chat.id)
-    await send(ctx.bot, update.effective_chat.id, await grades_text(T(ctx), db.get_json(ctx.user_data["_user"], "credits")))
+    await send(ctx.bot, update.effective_chat.id, await grades_text(T(ctx), db.get_json(ctx.user_data["_user"], "credits")),
+               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎯 Сколько нужно на A/B/C", callback_data="need:list")]]))
 
 
 @guard
@@ -1091,7 +1444,8 @@ async def cmd_analyze(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard
 async def cmd_gpa(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await typing(ctx, update.effective_chat.id)
-    await send(ctx.bot, update.effective_chat.id, await gpa_text(T(ctx), db.get_json(ctx.user_data["_user"], "credits")))
+    await send(ctx.bot, update.effective_chat.id, await gpa_text(T(ctx), db.get_json(ctx.user_data["_user"], "credits")),
+               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎯 Сколько нужно на A/B/C", callback_data="need:list")]]))
 
 
 @guard
@@ -1478,6 +1832,7 @@ async def post_init(app: Application) -> None:
         BotCommand("deadlines", "Дедлайны на 2 недели"),
         BotCommand("grades", "Оценки"),
         BotCommand("gpa", "GPA"),
+        BotCommand("need", "Сколько нужно набрать на A/B/C"),
         BotCommand("attendance", "Посещаемость"),
         BotCommand("credits", "Кредиты курсов для GPA"),
         BotCommand("hw", "Помощь с заданием"),
@@ -1501,7 +1856,8 @@ async def post_init(app: Application) -> None:
     except Exception as e:
         log.warning("Описание бота не обновлено: %s", e)
     log.info("Пользователей с подключённым Canvas: %s", len(db.all_connected()))
-    app.bot_data["bg"] = [asyncio.create_task(grades_loop(app)), asyncio.create_task(morning_loop(app))]
+    app.bot_data["bg"] = [asyncio.create_task(grades_loop(app)), asyncio.create_task(morning_loop(app)),
+                          asyncio.create_task(fast_loop(app))]
 
 
 async def post_stop(app: Application) -> None:
@@ -1519,6 +1875,8 @@ def main() -> None:
     app.add_handler(CommandHandler(["deadlines", "dl"], cmd_deadlines))
     app.add_handler(CommandHandler("grades", cmd_grades))
     app.add_handler(CommandHandler("gpa", cmd_gpa))
+    app.add_handler(CommandHandler("need", cmd_need))
+    app.add_handler(CallbackQueryHandler(on_need, pattern=r"^need:(\d+|list)$"))
     app.add_handler(CommandHandler(["attendance", "att"], cmd_attendance))
     app.add_handler(CommandHandler("credits", cmd_credits))
     app.add_handler(CommandHandler("hw", cmd_hw))

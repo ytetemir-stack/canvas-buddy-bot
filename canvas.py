@@ -128,6 +128,32 @@ async def assignment(tok: str, course_id: int, assignment_id: int) -> dict:
     })
 
 
+async def announcements(tok: str, course_ids: list[int], since: datetime) -> list[dict]:
+    """Объявления курсов с даты since."""
+    if not course_ids:
+        return []
+    return await get(tok, "/api/v1/announcements", {
+        "context_codes[]": [f"course_{c}" for c in course_ids],
+        "start_date": iso(since), "per_page": 50,
+    }, max_pages=3)
+
+
+async def conversations(tok: str) -> list[dict]:
+    """Последние беседы во входящих Canvas (Inbox)."""
+    return await get(tok, "/api/v1/conversations", {"scope": "inbox", "per_page": 20}, max_pages=1)
+
+
+async def assignment_groups(tok: str, course_id: int) -> list[dict]:
+    """Группы заданий курса с весами, заданиями и оценками студента."""
+    return await get(tok, f"/api/v1/courses/{course_id}/assignment_groups", {
+        "include[]": ["assignments", "submission"], "per_page": 100,
+    })
+
+
+async def course(tok: str, course_id: int) -> dict:
+    return await get(tok, f"/api/v1/courses/{course_id}", {"include[]": ["total_scores"]})
+
+
 async def course_page(tok: str, course_id: int, url: str) -> dict:
     return await get(tok, f"/api/v1/courses/{course_id}/pages/{url}")
 
