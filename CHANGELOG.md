@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.3.0 (2026-12-11)
+
+### Added
+- **⏰ Deadline reminders**: a message before each unsubmitted deadline, 2 hours ahead by default. Students pick one or several times (1 h to 2 days) in ⚙️ Settings.
+- **📢 Announcements and teacher messages**: new course announcements and unread Canvas Inbox messages are forwarded to Telegram with a link back to Canvas.
+- **🎯 What score do I need** (`/need`, button under grades and GPA): using the course's assignment group weights, shows the average needed on the remaining work for A, B, C and D, or that a grade is already secured or out of reach.
+- **🗓 Weekly summary**: every Sunday evening, new grades, missed work, next week's deadlines, calendar dates and exams.
+- **📁 Materials** (`/files`): pick a subject, type what you need ("lecture 5", "week 3 lab"), get the file itself in Telegram. Falls back to module files when the Files tab is hidden. "Latest files" button.
+- **📤 Submit homework from Telegram**: only from an assignment opened in 📚 Homework; checks that it accepts file uploads, allowed formats and lock date, asks for confirmation, uploads to Canvas and verifies the submission.
+
 ## v1.2.0 (2026-12-11)
 
 ### Added

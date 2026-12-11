@@ -50,13 +50,15 @@ BTN_GPA, BTN_ATT, BTN_SET, BTN_EX = "🎓 GPA", "🙋 Посещаемость",
 BTN_CAL = "🗓 Календарь"
 BTN_IDEA = "💡 Предложить идею"
 BTN_TEACH = "👩‍🏫 Преподаватели"
+BTN_FILES = "📁 Материалы"
 IDEAS_PER_DAY = 5
 MENU = ReplyKeyboardMarkup(
     [[KeyboardButton(BTN_TODAY), KeyboardButton(BTN_DL)],
      [KeyboardButton(BTN_GRADES), KeyboardButton(BTN_HW)],
      [KeyboardButton(BTN_GPA), KeyboardButton(BTN_ATT)],
      [KeyboardButton(BTN_EX), KeyboardButton(BTN_AN)],
-     [KeyboardButton(BTN_CAL), KeyboardButton(BTN_SET)],
+     [KeyboardButton(BTN_CAL), KeyboardButton(BTN_FILES)],
+     [KeyboardButton(BTN_SET)],
      [KeyboardButton(BTN_TEACH), KeyboardButton(BTN_IDEA)]],
     resize_keyboard=True,
     input_field_placeholder="💬 Напишите вопрос по учёбе — я отвечу",
@@ -167,6 +169,7 @@ def guard(fn=None, *, need_canvas: bool = True):
         ctx.user_data["_user"] = user
         if msg and msg.text and msg.text.startswith("/") and fn.__name__ != "cmd_idea":
             ctx.user_data.pop("await_idea", None)  # другая команда отменяет ожидание идеи
+            ctx.user_data.pop("await_files", None)
         ctx.user_data["_tok"] = db.token(user) if user.get("token_ok") else None
         if need_canvas and not ctx.user_data["_tok"]:
             if update.callback_query:
@@ -877,6 +880,272 @@ async def send_weekly(app: Application, user: dict) -> None:
         await send(app.bot, user["tg_id"], await weekly_text(tok, user), reply_markup=kb)
 
 
+# ================================================================ материалы курса
+
+FILE_SEND_LIMIT = 49 * 1024 * 1024  # Telegram: бот может отправить файл до 50 МБ
+SYNONYMS = {"лекция": "lecture", "лекцию": "lecture", "лекции": "lecture", "лек": "lecture",
+            "презентация": "presentation", "презентацию": "presentation", "слайды": "slides",
+            "лаба": "lab", "лабу": "lab", "лабораторная": "lab", "неделя": "week", "неделю": "week",
+            "семинар": "seminar", "практика": "practice", "силлабус": "syllabus", "задание": "assignment",
+            "экзамен": "exam", "мидтерм": "midterm", "финал": "final", "тест": "quiz", "глава": "chapter"}
+STOP_WORDS = {"найди", "найти", "скинь", "дай", "мне", "про", "по", "на", "в", "и", "файл", "файлы", "материал",
+              "материалы", "пожалуйста", "the", "a", "of", "about", "тема", "тему"}
+
+
+def _norm(s: str) -> str:
+    return " " + re.sub(r"[\s_\-.,()\[\]]+", " ", (s or "").lower()) + " "
+
+
+def search_files(files: list[dict], query: str, limit: int = 8) -> list[dict]:
+    words = [w for w in re.findall(r"\w+", query.lower()) if w not in STOP_WORDS]
+    if not words:
+        return []
+    scored = []
+    for f in files:
+        name = _norm(f.get("display_name") or f.get("filename"))
+        score = 0
+        for w in words:
+            variants = {w, SYNONYMS.get(w, w)}
+            if w.isdigit():
+                if re.search(rf"(?<!\d)0*{int(w)}(?!\d)", name):
+                    score += 2
+            elif any(v in name for v in variants):
+                score += 1
+        if score:
+            scored.append((score, f.get("updated_at") or "", f))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [f for _, _, f in scored[:limit]]
+
+
+async def load_course_files(ctx, tok: str, cid: int) -> list[dict]:
+    cache = ctx.user_data.setdefault("files_cache", {})
+    hit = cache.get(cid)
+    if hit and hit[0] > datetime.now(timezone.utc) - timedelta(minutes=10):
+        return hit[1]
+    try:
+        files = await canvas.course_files(tok, cid)
+    except canvas.TokenInvalid:
+        raise
+    except canvas.CanvasError:
+        files = []
+    if not files:  # вкладка «Файлы» закрыта — ищем в модулях
+        try:
+            files = await canvas.module_files(tok, cid)
+        except canvas.CanvasError:
+            files = []
+    cache[cid] = (datetime.now(timezone.utc), files)
+    return files
+
+
+def file_buttons(files: list[dict], cid: int) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(("📄 " + (f.get("display_name") or "файл"))[:60], callback_data=f"mat:f:{f['id']}")]
+            for f in files]
+    rows.append([InlineKeyboardButton("🔎 Искать ещё здесь", callback_data=f"mat:c:{cid}"),
+                 InlineKeyboardButton("⬅️ Другой предмет", callback_data="mat:list")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def courses_picker(tok: str, prefix: str) -> InlineKeyboardMarkup:
+    cs = await canvas.courses(tok)
+    return InlineKeyboardMarkup([[InlineKeyboardButton((c.get("name") or "")[:60], callback_data=f"{prefix}:{c['id']}")]
+                                 for c in cs[:20]])
+
+
+@guard
+async def cmd_files(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data.pop("await_files", None)
+    await update.effective_message.reply_text("📁 В каком предмете искать материалы?",
+                                              reply_markup=await courses_picker(T(ctx), "mat:c"))
+
+
+@guard
+async def on_files(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    parts = q.data.split(":")
+    kind = parts[1]
+    tok = T(ctx)
+    if kind == "list":
+        await q.answer()
+        await q.message.reply_text("📁 В каком предмете искать?", reply_markup=await courses_picker(tok, "mat:c"))
+        return
+    if kind == "c":
+        await q.answer()
+        cid = int(parts[2])
+        name = next((c.get("name") for c in await canvas.courses(tok) if c["id"] == cid), "")
+        ctx.user_data["await_files"] = {"cid": cid, "name": name}
+        await send(ctx.bot, update.effective_chat.id,
+                   f"📁 <b>{esc(name)}</b>\nЧто найти? Напишите, например: «лекция 5», «week 3», «syllabus», «lab 2».",
+                   reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🆕 Последние файлы", callback_data=f"mat:n:{cid}")],
+                                                      [InlineKeyboardButton("⬅️ Другой предмет", callback_data="mat:list")]]))
+        return
+    if kind == "n":
+        await q.answer()
+        cid = int(parts[2])
+        ctx.user_data.pop("await_files", None)
+        files = await load_course_files(ctx, tok, cid)
+        files = sorted(files, key=lambda f: f.get("updated_at") or "", reverse=True)[:8]
+        if not files:
+            await q.message.reply_text("В этом курсе не нашёл файлов, доступных студентам.")
+            return
+        await q.message.reply_text("🆕 Последние файлы курса — нажмите, чтобы получить:", reply_markup=file_buttons(files, cid))
+        return
+    if kind == "f":
+        await q.answer("Загружаю…")
+        await send_canvas_file(ctx, update.effective_chat.id, tok, int(parts[2]))
+
+
+async def files_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE, query: str) -> None:
+    st = ctx.user_data.pop("await_files")
+    await typing(ctx, update.effective_chat.id)
+    files = await load_course_files(ctx, T(ctx), st["cid"])
+    found = search_files(files, query)
+    if not files:
+        await update.message.reply_text("В этом курсе не нашёл файлов, доступных студентам: возможно, преподаватель их скрыл.")
+        return
+    if not found:
+        await update.message.reply_text(
+            f"По запросу «{query}» ничего не нашёл в «{st['name']}». Попробуйте другое слово, как в названии файла "
+            "(часто они на английском: Lecture, Week, Lab).",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔎 Искать ещё", callback_data=f"mat:c:{st['cid']}"),
+                                                InlineKeyboardButton("🆕 Последние файлы", callback_data=f"mat:n:{st['cid']}")]]))
+        return
+    await update.message.reply_text(f"Нашёл в «{st['name']}» — нажмите, чтобы получить файл:",
+                                    reply_markup=file_buttons(found, st["cid"]))
+
+
+async def send_canvas_file(ctx, chat_id: int, tok: str, file_id: int) -> None:
+    f = await canvas.file_info(tok, file_id)
+    name = f.get("display_name") or f.get("filename") or "file"
+    url = f.get("url")
+    page = f"{canvas.CANVAS_URL}/files/{file_id}"
+    if f.get("locked_for_user") or not url:
+        await send(ctx.bot, chat_id, f"🔒 Файл «{esc(name)}» пока закрыт преподавателем. <a href=\"{page}\">Открыть в Canvas</a>")
+        return
+    if (f.get("size") or 0) > FILE_SEND_LIMIT:
+        await send(ctx.bot, chat_id, f"Файл «{esc(name)}» слишком большой для Telegram. <a href=\"{esc(url)}\">Скачать</a>")
+        return
+    await ctx.bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
+    data = await canvas.download(tok, url, FILE_SEND_LIMIT)
+    if data is None:
+        await send(ctx.bot, chat_id, f"Файл «{esc(name)}» слишком большой для Telegram. <a href=\"{esc(url)}\">Скачать</a>")
+        return
+    await ctx.bot.send_document(chat_id, document=data, filename=f.get("filename") or name, caption=name[:1000])
+
+
+# ================================================================ сдача домашки файлом
+
+SUBMIT_LIMIT = 20 * 1024 * 1024  # больше Telegram не даёт боту скачать
+
+
+async def check_submittable(tok: str, cid: int, aid: int) -> tuple[dict, str | None]:
+    """(задание, причина, почему нельзя сдать через бота | None)."""
+    a = await canvas.assignment(tok, cid, aid)
+    types = a.get("submission_types") or []
+    now = datetime.now(timezone.utc)
+    if "online_upload" not in types:
+        how = ", ".join(types) or "не указан"
+        return a, f"Это задание не принимает файлы (способ сдачи: {how}). Сдайте его в Canvas."
+    if a.get("is_quiz_assignment") or a.get("quiz_id"):
+        return a, "Тесты через бота не сдаются. Откройте тест в Canvas."
+    if a.get("locked_for_user"):
+        return a, "Задание закрыто для сдачи в Canvas."
+    lock = canvas.parse_dt(a.get("lock_at"))
+    if lock and lock < now:
+        return a, "Срок сдачи закрыт: Canvas больше не принимает работы по этому заданию."
+    return a, None
+
+
+@guard
+async def on_submit(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    action = q.data.split(":")[1]
+    tok = T(ctx)
+    hw = ctx.user_data.get("hw") or {}
+    if action == "no":
+        await q.answer("Отменено")
+        ctx.user_data.pop("await_submit", None)
+        ctx.user_data.pop("pending_submit", None)
+        await q.edit_message_text("Отменил, ничего не сдано.")
+        return
+    if action == "start":
+        await q.answer()
+        if not hw.get("aid"):
+            await q.message.reply_text("Сначала выберите задание: /hw")
+            return
+        a, why = await check_submittable(tok, hw["cid"], hw["aid"])
+        if why:
+            await send(ctx.bot, update.effective_chat.id, f"⚠️ {esc(why)}" + (f'\n<a href="{esc(a.get("html_url"))}">Открыть задание</a>' if a.get("html_url") else ""))
+            return
+        ctx.user_data["await_submit"] = {"cid": hw["cid"], "aid": hw["aid"], "name": a.get("name"), "course": hw.get("course", ""),
+                                         "ext": [e.lower().lstrip(".") for e in a.get("allowed_extensions") or []]}
+        ext = ctx.user_data["await_submit"]["ext"]
+        await send(ctx.bot, update.effective_chat.id,
+                   f"📤 Пришлите файл для задания <b>{esc(a.get('name'))}</b>.\n"
+                   + (f"Разрешённые форматы: <b>{esc(', '.join(ext))}</b>\n" if ext else "")
+                   + "Отправьте его именно как файл (скрепка → Файл), не как фото. Перед сдачей я переспрошу.",
+                   reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена", callback_data="sub:no")]]))
+        return
+    if action == "yes":
+        pend = ctx.user_data.pop("pending_submit", None)
+        ctx.user_data.pop("await_submit", None)
+        if not pend:
+            await q.answer("Нечего сдавать")
+            return
+        await q.answer("Сдаю…")
+        await q.edit_message_text(f"⏳ Загружаю «{pend['file_name']}» в Canvas…")
+        a, why = await check_submittable(tok, pend["cid"], pend["aid"])
+        if why:
+            await q.edit_message_text(f"⚠️ {why}")
+            return
+        f = await ctx.bot.get_file(pend["file_id"])
+        data = bytes(await f.download_as_bytearray())
+        try:
+            await canvas.submit_file(tok, pend["cid"], pend["aid"], pend["file_name"], data, pend["mime"])
+            sub = await canvas.my_submission(tok, pend["cid"], pend["aid"])
+        except canvas.TokenInvalid:
+            raise
+        except Exception as e:
+            log.warning("Сдача не удалась: %s", e)
+            await q.edit_message_text("❌ Не получилось сдать через бота. Сдайте, пожалуйста, в Canvas: "
+                                      + (a.get("html_url") or canvas.CANVAS_URL))
+            return
+        if sub.get("submitted_at") and sub.get("workflow_state") in ("submitted", "pending_review", "graded"):
+            when = fmt_when(local(canvas.parse_dt(sub["submitted_at"])))
+            late = " ⚠️ после срока" if sub.get("late") else ""
+            await q.edit_message_text(f"✅ Сдано в Canvas ({when}){late}\nЗадание: {pend['name']}\nФайл: {pend['file_name']}\n"
+                                      f"Проверить: {a.get('html_url') or ''}")
+        else:
+            await q.edit_message_text("⚠️ Файл загружен, но Canvas не подтвердил сдачу. Проверьте в Canvas: "
+                                      + (a.get("html_url") or canvas.CANVAS_URL))
+
+
+async def take_submission_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    st = ctx.user_data["await_submit"]
+    m = update.message
+    if m.photo or not m.document:
+        await m.reply_text("Пришлите работу как файл (скрепка → Файл), а не как фото: так Canvas получит оригинал.")
+        return
+    doc = m.document
+    name = doc.file_name or "file"
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if st["ext"] and ext not in st["ext"]:
+        await m.reply_text(f"Это задание принимает только: {', '.join(st['ext'])}. Пришлите файл в нужном формате.")
+        return
+    if (doc.file_size or 0) > SUBMIT_LIMIT:
+        await m.reply_text("Файл больше 20 МБ: Telegram не даёт боту его скачать. Сдайте его прямо в Canvas.")
+        return
+    sub = await canvas.my_submission(T(ctx), st["cid"], st["aid"])
+    already = sub.get("submitted_at") and sub.get("workflow_state") != "unsubmitted"
+    ctx.user_data["pending_submit"] = {**st, "file_id": doc.file_id, "file_name": name,
+                                       "mime": doc.mime_type or "application/octet-stream"}
+    text = (f"📤 <b>Сдать этот файл?</b>\n\nФайл: <b>{esc(name)}</b>\nЗадание: <b>{esc(st['name'])}</b>\n"
+            + (f"Курс: {esc(st['course'])}\n" if st.get("course") else "")
+            + ("\n⚠️ Вы уже сдавали это задание. Будет новая попытка, преподаватель увидит последнюю.\n" if already else ""))
+    await send(ctx.bot, update.effective_chat.id, text,
+               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да, сдать", callback_data="sub:yes"),
+                                                   InlineKeyboardButton("Отмена", callback_data="sub:no")]]))
+
+
 # ================================================================ экзамены
 
 def group_picker(prefix: str = "grp") -> InlineKeyboardMarkup:
@@ -1064,6 +1333,7 @@ HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
 {BTN_HW} /hw — выбрать задание и разобрать его с репетитором
 {BTN_EX} /exams — расписание экзаменов вашей группы
 {BTN_CAL} /calendar — академический календарь: сроки Add/Drop/Withdrawal, мидтермы, каникулы, праздники
+{BTN_FILES} /files — найти лекцию или файл курса и получить его прямо сюда
 {BTN_TEACH} /teachers — преподаватели вашей группы и их почты
 {BTN_IDEA} /idea — предложить, что добавить в бота
 {BTN_AN} /analyze — разбор учёбы: где риск, что делать в первую очередь
@@ -1576,9 +1846,12 @@ HW_ACTIONS = {
 }
 
 
-def hw_keyboard() -> InlineKeyboardMarkup:
+def hw_keyboard(can_submit: bool = False) -> InlineKeyboardMarkup:
     b = [InlineKeyboardButton(v[0], callback_data=f"act:{k}") for k, v in HW_ACTIONS.items()]
-    return InlineKeyboardMarkup([b[:2], b[2:]])
+    rows = [b[:2], b[2:]]
+    if can_submit:
+        rows.append([InlineKeyboardButton("📤 Сдать файл в Canvas", callback_data="sub:start")])
+    return InlineKeyboardMarkup(rows)
 
 
 @guard
@@ -1613,7 +1886,9 @@ async def on_hw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx_lines.append("Это тест/экзам, срок уже прошёл: можно разбирать вопросы и ошибки студента для работы над ошибками.")
     ctx_lines.append("Описание:\n" + (desc[:15000] or "(описание пустое — возможно, задание в приложенном файле)"))
     ctx.user_data["hw"] = {"title": a.get("name"), "context": "\n".join(ctx_lines), "url": a.get("html_url"),
-                           "test_open": bool(is_test and not closed)}
+                           "test_open": bool(is_test and not closed), "cid": int(cid), "aid": int(aid),
+                           "course": course.get("name", "")}
+    can_submit = "online_upload" in (a.get("submission_types") or []) and not is_test and not a.get("locked_for_user")
     ctx.user_data["history"] = []
 
     preview = desc[:1200] + ("…" if len(desc) > 1200 else "")
@@ -1623,7 +1898,7 @@ async def on_hw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             + ("🔒 <b>Это открытый тест/экзам.</b> С ответами на его вопросы не помогу, но объясню темы и помогу подготовиться.\n\n"
                if is_test and not closed else "")
             + "Что делаем? Можно и просто написать вопрос.")
-    await send(ctx.bot, update.effective_chat.id, text, reply_markup=hw_keyboard())
+    await send(ctx.bot, update.effective_chat.id, text, reply_markup=hw_keyboard(can_submit))
 
 
 @guard
@@ -1700,6 +1975,7 @@ async def on_idea_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     ctx.user_data.pop("await_idea", None)
+    ctx.user_data.pop("await_files", None)
     await q.edit_message_text("Хорошо, отменил. Если появится идея, нажмите «💡 Предложить идею».")
 
 
@@ -1756,6 +2032,13 @@ async def cmd_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard(need_canvas=False)
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     t = update.message.text.strip()
+    if t == BTN_FILES:
+        ctx.user_data.pop("await_idea", None)
+        await cmd_files(update, ctx)
+        return
+    if ctx.user_data.get("await_files") and t not in MENU_BUTTONS and ctx.user_data.get("_tok"):
+        await files_search(update, ctx, t)
+        return
     if t == BTN_TEACH:
         ctx.user_data.pop("await_idea", None)
         await cmd_teachers(update, ctx)
@@ -1768,6 +2051,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await save_idea(update, ctx, t)
         return
     ctx.user_data.pop("await_idea", None)
+    ctx.user_data.pop("await_files", None)
+    if t in MENU_BUTTONS:
+        ctx.user_data.pop("await_submit", None)
     m = re.search(canvas.TOKEN_RE, t)
     if m:
         await try_connect(update, ctx, m.group(0))
@@ -1792,6 +2078,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard
 async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
+    if ctx.user_data.get("await_submit"):
+        await take_submission_file(update, ctx)
+        return
     caption = (m.caption or "").strip() or "Вот моё решение / материал. Проверь и прокомментируй."
     if m.photo:
         f = await m.photo[-1].get_file()
@@ -1838,6 +2127,7 @@ async def post_init(app: Application) -> None:
         BotCommand("hw", "Помощь с заданием"),
         BotCommand("exams", "Расписание экзаменов"),
         BotCommand("calendar", "Академический календарь"),
+        BotCommand("files", "Материалы курса"),
         BotCommand("teachers", "Преподаватели и их почты"),
         BotCommand("idea", "Предложить идею для бота"),
         BotCommand("analyze", "Анализ учёбы"),
@@ -1891,6 +2181,9 @@ def main() -> None:
     app.add_handler(CommandHandler(["exams", "exam"], cmd_exams))
     app.add_handler(CommandHandler(["calendar", "cal"], cmd_calendar))
     app.add_handler(CommandHandler(["teachers", "teacher"], cmd_teachers))
+    app.add_handler(CommandHandler(["files", "materials"], cmd_files))
+    app.add_handler(CallbackQueryHandler(on_files, pattern=r"^mat:(list|[cnf]:\d+)$"))
+    app.add_handler(CallbackQueryHandler(on_submit, pattern=r"^sub:(start|yes|no)$"))
     app.add_handler(CallbackQueryHandler(on_group_teachers, pattern=r"^grpt:\d$"))
     app.add_handler(CommandHandler(["idea", "feedback"], cmd_idea))
     app.add_handler(CallbackQueryHandler(on_idea_cancel, pattern=r"^idea:cancel$"))

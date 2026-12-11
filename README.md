@@ -10,6 +10,8 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 
 ## What's new
 
+**v1.3.0 (11 Dec 2026):** deadline reminders, announcements and teacher messages in Telegram, “what score do I need”, Sunday summary, course materials search and homework submission from Telegram.
+
 **v1.2.0 (11 Dec 2026):** academic calendar 2026–27 with Kazakhstan holidays, a “Suggest an idea” button, reminders about key dates in the morning plan, and the Innotech GPA method with 2.0 / 3.0 thresholds.
 
 **v1.1.1 (11 Dec 2026):** GPA follows the Innotech method (A=4, B=3, C=2, D=1, F=0) and shows the 2.0 diploma and 3.0 ASU-transfer thresholds.
@@ -29,6 +31,12 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 | 🗓 Calendar | Official academic calendar and national holidays; Add/Drop/Withdrawal deadlines, assessment windows, breaks and holidays show up in the morning plan | no |
 | 👩‍🏫 Teachers | The student's group teachers by subject with their emails | no |
 | 💡 Suggest an idea | Students send ideas and bug reports; they reach the admin in Telegram, who can answer with `/reply` | no |
+| ⏰ Deadline reminders | A reminder before each unsubmitted deadline (2 h by default, configurable) | no |
+| 📢 Announcements | New course announcements and Canvas Inbox messages in Telegram | no |
+| 🎯 What score do I need | Average needed on the remaining work for each letter grade, using Canvas assignment weights | no |
+| 🗓 Weekly summary | Sunday evening: grades, missed work, next week's deadlines and dates | no |
+| 📁 Materials | Search a course's files by name and get the file in Telegram | no |
+| 📤 Submit from Telegram | Submit a file to the selected assignment after confirmation, with format and deadline checks | no |
 | 📝 Exams | Students pick their group (1–7) once; the bot shows that group's exam timetable (date, time, room, examiner) and flags exams today/tomorrow in the morning plan | no |
 | 🙋 Attendance | Attendance % per course, taken from Roll Call Attendance assignments | no |
 | 📚 Homework help | Pick an assignment; the bot pulls its description, rubric and due date from Canvas. It solves the task with you, writes and reviews code, makes a draft, explains the theory, or checks your solution (text, photo or PDF). Work overdue by more than a week is hidden behind a separate button | yes |
@@ -82,5 +90,5 @@ Every push to `main` that touches the code runs [`.github/workflows/deploy.yml`]
 
 ## Commands
 
-`/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/exams` · `/calendar` · `/teachers` · `/idea` · `/hw` · `/analyze` · `/new` · `/settings` (⚙️ menu: morning plan on/off and time, grade alerts, Canvas connection) · `/morning HH:MM|off` · `/connect` · `/disconnect`
+`/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/exams` · `/calendar` · `/need` · `/files` · `/teachers` · `/idea` · `/hw` · `/analyze` · `/new` · `/settings` (⚙️ menu: morning plan on/off and time, grade alerts, Canvas connection) · `/morning HH:MM|off` · `/connect` · `/disconnect`
 Admin: `/stats` · `/ideas` · `/reply ID text` · `/block ID` · `/unblock ID`

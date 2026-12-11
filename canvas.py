@@ -154,6 +154,79 @@ async def course(tok: str, course_id: int) -> dict:
     return await get(tok, f"/api/v1/courses/{course_id}", {"include[]": ["total_scores"]})
 
 
+# ------------------------------------------------------------------ материалы курса
+
+async def course_files(tok: str, course_id: int) -> list[dict]:
+    """Все файлы курса (если у студента открыта вкладка «Файлы»), свежие сверху."""
+    return await get(tok, f"/api/v1/courses/{course_id}/files", {"sort": "updated_at", "order": "desc", "per_page": 100},
+                     max_pages=5)
+
+
+async def module_files(tok: str, course_id: int) -> list[dict]:
+    """Файлы из модулей курса (когда вкладка «Файлы» закрыта): [{id, display_name, updated_at, module}]."""
+    mods = await get(tok, f"/api/v1/courses/{course_id}/modules", {"include[]": ["items"], "per_page": 50}, max_pages=5)
+    out = []
+    for m in mods:
+        for it in m.get("items") or []:
+            if it.get("type") == "File" and it.get("content_id"):
+                out.append({"id": it["content_id"], "display_name": it.get("title") or "", "module": m.get("name"),
+                            "updated_at": None})
+    return out
+
+
+async def file_info(tok: str, file_id: int) -> dict:
+    return await get(tok, f"/api/v1/files/{file_id}")
+
+
+async def download(tok: str, url: str, limit: int) -> bytes | None:
+    """Скачать файл по ссылке Canvas. None, если больше limit байт."""
+    async with client().stream("GET", url, headers={"Authorization": f"Bearer {tok}"}) as r:
+        r.raise_for_status()
+        buf = bytearray()
+        async for chunk in r.aiter_bytes():
+            buf.extend(chunk)
+            if len(buf) > limit:
+                return None
+        return bytes(buf)
+
+
+# ------------------------------------------------------------------ сдача задания файлом
+
+async def _post(tok: str, path: str, data) -> dict:
+    resp = await client().post(path, data=data, headers={"Authorization": f"Bearer {tok}"})
+    if resp.status_code == 401:
+        raise TokenInvalid("Canvas не принял ваш токен. Подключите заново: /connect")
+    if resp.status_code >= 400:
+        raise CanvasError(f"Canvas отклонил запрос ({resp.status_code}): {resp.text[:200]}")
+    return resp.json()
+
+
+async def submit_file(tok: str, course_id: int, assignment_id: int, name: str, data: bytes, content_type: str) -> dict:
+    """Загрузить файл и сдать задание (online_upload). Возвращает сабмишн."""
+    base = f"/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions"
+    pre = await _post(tok, f"{base}/self/files", {"name": name, "size": str(len(data)), "content_type": content_type})
+    upload_url, params = pre.get("upload_url"), pre.get("upload_params") or {}
+    if not upload_url:
+        raise CanvasError("Canvas не дал адрес для загрузки файла.")
+    # сам файл загружается без токена, по одноразовой ссылке
+    async with httpx.AsyncClient(timeout=120, follow_redirects=False) as raw:
+        up = await raw.post(upload_url, data=params, files={"file": (name, data, content_type)})
+    if up.status_code in (301, 302, 303):
+        info = await get(tok, up.headers["location"])
+    elif up.status_code < 300:
+        info = up.json()
+    else:
+        raise CanvasError(f"Не удалось загрузить файл в Canvas ({up.status_code}).")
+    file_id = info.get("id")
+    if not file_id:
+        raise CanvasError("Canvas не вернул номер загруженного файла.")
+    return await _post(tok, base, {"submission[submission_type]": "online_upload", "submission[file_ids][]": str(file_id)})
+
+
+async def my_submission(tok: str, course_id: int, assignment_id: int) -> dict:
+    return await get(tok, f"/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/self")
+
+
 async def course_page(tok: str, course_id: int, url: str) -> dict:
     return await get(tok, f"/api/v1/courses/{course_id}/pages/{url}")
 
