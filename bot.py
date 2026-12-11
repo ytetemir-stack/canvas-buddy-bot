@@ -455,7 +455,25 @@ def plan_credits(c: dict) -> float | None:
         letters, digits = re.match(r"([A-Z]+)(\d+)", code).groups()
         if re.search(rf"(?<![A-Z]){letters}[\s\-_.]*{digits}(?!\d)", hay):
             return cr
+    # в Canvas у части курсов кода нет, только название (часто на английском) — ищем по ключевым словам
+    name = f"{c.get('course_code', '')} {c.get('name', '')}".lower()
+    for pattern, code in NAME_TO_CODE:
+        if re.search(pattern, name) and code in DEFAULT_CREDITS:
+            return DEFAULT_CREDITS[code]
     return None
+
+
+# название курса → код учебного плана (1 курс Innotech)
+NAME_TO_CODE = [
+    (r"history\s+of\s+kazakhstan|истори[яи]\s+казахстан|қазақстан\s+тарих", "INN101"),
+    (r"kazakh\s+lang|казахск|қазақ\s+тілі", "INN102"),
+    (r"tech(nology)?,?\s+soci|sustainab|устойчив", "CEE181"),
+    (r"fundamentals\s+of\s+(pal|program)|основы\s+программ", "IFT101"),
+    (r"\bhse\b|human[\s-]+systems|человеко-машин", "HSE101"),
+    (r"operating\s+system|операционн", "IFT103"),
+]
+# не учебные курсы, которые не входят в GPA
+NOT_ACADEMIC = re.compile(r"orientation|ориентац|advising|эдвайз|library|библиотек|sandbox|песочниц", re.I)
 
 
 def gpa_rows(cs: list[dict], credits: dict) -> tuple[list[dict], float | None, bool]:
@@ -463,13 +481,23 @@ def gpa_rows(cs: list[dict], credits: dict) -> tuple[list[dict], float | None, b
     Порядок: кредиты студента (/credits) → учебный план → без кредитов (тогда все курсы с равным весом)."""
     known = {course_key(c): credits.get(course_key(c), plan_credits(c)) for c in cs}
     has_credits = any(v for v in known.values())
+    guessed = set()
+    if has_credits:
+        # курс с оценкой, но без найденных кредитов: считаем со средним числом кредитов, а не выкидываем
+        vals = sorted(v for v in known.values() if v)
+        typical = vals[len(vals) // 2]
+        for c in cs:
+            k = course_key(c)
+            if known[k] is None and not NOT_ACADEMIC.search(c.get("name") or ""):
+                known[k] = typical
+                guessed.add(k)
     rows = []
     for c in cs:
         e = enrollment(c)
         pct = e.get("computed_current_score")
         key = course_key(c)
         cr = known[key] if has_credits else 1
-        row = {"name": c.get("name"), "key": key, "pct": pct, "credits": cr}
+        row = {"name": c.get("name"), "key": key, "pct": pct, "credits": cr, "guessed": key in guessed}
         if pct is not None:
             row["letter"], row["points"] = to_letter(pct)
             # если в курсе настроена буквенная шкала вуза — верим букве из Canvas
@@ -500,7 +528,8 @@ async def gpa_text(tok: str, credits: dict) -> str:
     lines = ["<b>🎓 GPA (по текущим оценкам Canvas)</b>"]
     for r in rows:
         cr = r["credits"]
-        crs = f", {cr:g} кр." if has_credits and cr else (", не учитывается" if has_credits and not cr else "")
+        crs = (f", {cr:g} кр.{'?' if r.get('guessed') else ''}" if has_credits and cr
+               else (", не учитывается" if has_credits and not cr else ""))
         if r["pct"] is None:
             lines.append(f"• {esc(r['name'])}: <i>оценок ещё нет</i>{esc(crs)}")
         else:
@@ -510,6 +539,9 @@ async def gpa_text(tok: str, credits: dict) -> str:
     else:
         lines.append(f"\n<b>GPA: {gpa:.2f}</b> из 4.00")
         lines.append(gpa_thresholds(gpa))
+    if any(r.get("guessed") for r in rows):
+        lines.append("\n<i>кр.? — кредитов этого курса нет в учебном плане, считаю как у большинства курсов. "
+                     "Поправить: /credits</i>")
     if not has_credits:
         lines.append("\n<i>Сейчас все курсы считаются с одинаковым весом. Чтобы считать по кредитам, задайте их, например:</i>\n"
                      "<code>/credits " + esc(rows[0]["key"] if rows else "MATH101") + " 5</code>\n"
