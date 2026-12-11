@@ -3,6 +3,7 @@
 **English** · [Русский](README.ru.md)
 
 [![CI](https://github.com/ytetemir-stack/canvas-buddy-bot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ytetemir-stack/canvas-buddy-bot/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ytetemir-stack/canvas-buddy-bot)](https://github.com/ytetemir-stack/canvas-buddy-bot/releases)
 [![Telegram](https://img.shields.io/badge/Telegram-@canvas__buddy__kz__bot-26A5E4?logo=telegram&logoColor=white)](https://t.me/canvas_buddy_kz_bot)
 
 **Try it:** [@canvas_buddy_kz_bot](https://t.me/canvas_buddy_kz_bot) (for students on Innotech's Canvas)
@@ -11,13 +12,17 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 
 ## What's new
 
+**v1.3.2 (11 Dec 2026):** the token encryption key lives in a read-only secret file instead of `.env`, a server hardening script, a threat model in this README, CI on every push, and a GPA fix for courses that Canvas lists without a code.
+
+**v1.3.1 (11 Dec 2026):** flood protection, limits on `/connect` and AI requests, Canvas tokens sent only to the university's host, `/privacy`, and a locked-down container.
+
 **v1.3.0 (11 Dec 2026):** deadline reminders, announcements and teacher messages in Telegram, “what score do I need”, Sunday summary, course materials search and homework submission from Telegram.
 
-**v1.2.0 (11 Dec 2026):** academic calendar 2026–27 with Kazakhstan holidays, a “Suggest an idea” button, reminders about key dates in the morning plan, and the Innotech GPA method with 2.0 / 3.0 thresholds.
+**v1.2.0 (11 Dec 2026):** academic calendar 2026–27 with Kazakhstan holidays, a “Suggest an idea” button, teachers by group, auto-deploy, and the Innotech GPA method with 2.0 / 3.0 thresholds.
 
-**v1.1.1 (11 Dec 2026):** GPA follows the Innotech method (A=4, B=3, C=2, D=1, F=0) and shows the 2.0 diploma and 3.0 ASU-transfer thresholds.
+**v1.1.0 (11 Dec 2026):** settings menu, exam timetable by group, GPA with real course credits, older overdue homework behind a button, direct AI help by default.
 
-**v1.1.0 (11 Dec 2026):** settings menu, exam timetable by group, GPA with real course credits, older overdue homework behind a button, direct AI help by default. See [CHANGELOG.md](CHANGELOG.md).
+Full history: [CHANGELOG.md](CHANGELOG.md) · [Releases](https://github.com/ytetemir-stack/canvas-buddy-bot/releases)
 
 ## Features
 
