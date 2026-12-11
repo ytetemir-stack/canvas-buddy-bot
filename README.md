@@ -93,6 +93,7 @@ The bot works in the background (morning plan, grade alerts, reminders), so it h
 | Key exposed via `docker inspect`, `/proc/*/environ`, copies of `.env` | yes | the key is not in `.env` but in `secrets/secret_key` (mode 400, bot user only), mounted read-only as `/run/secrets/secret_key` |
 | A bug in the bot | partly | non-root, read-only container with no capabilities and resource limits; tokens are only sent to the Canvas host |
 | SSH brute force, scanners | yes | key-only SSH, ufw (SSH only), fail2ban, automatic security updates ([deploy/harden-server.sh](deploy/harden-server.sh)) |
+| The key itself leaks | yes | [deploy/rotate-key.sh](deploy/rotate-key.sh) replaces the key and re-encrypts every token; students do not reconnect |
 | Root access to the server (attacker or owner) | **no** | not possible with this design; students are advised to set a token expiry and revoke the token in Canvas when they disconnect |
 
 The only way to remove the server owner's access to tokens entirely is Canvas OAuth (a Developer Key issued by the university IT team): short-lived tokens that can be revoked centrally. That is a possible next step.
