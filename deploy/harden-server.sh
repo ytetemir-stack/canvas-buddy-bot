@@ -8,14 +8,18 @@
 #   4. автоматические обновления безопасности (unattended-upgrades).
 # Контейнеры ботов не трогает: Telegram-боты работают через исходящие запросы, входящие порты им не нужны.
 # ВАЖНО: не закрывайте текущую SSH-сессию, пока не проверите вход в новом окне.
-set -euo pipefail
+set -uo pipefail
+trap 'echo "❌ Ошибка в строке $LINENO, скрипт остановлен"' ERR
+set -e
 
 [ "$(id -u)" = 0 ] || { echo "Запустите от root (sudo bash $0)"; exit 1; }
 export DEBIAN_FRONTEND=noninteractive
 
 ask() { read -r -p "$1 [y/N] " a; [[ "$a" =~ ^[YyДд] ]]; }
 
-SSH_PORT=$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}')
+# на Ubuntu с ssh.socket каталога /run/sshd может не быть, тогда sshd -T/-t падают
+mkdir -p /run/sshd && chmod 755 /run/sshd
+SSH_PORT=$( (sshd -T 2>/dev/null || true) | awk '/^port /{print $2; exit}')
 SSH_PORT=${SSH_PORT:-22}
 echo "SSH слушает порт $SSH_PORT"
 
