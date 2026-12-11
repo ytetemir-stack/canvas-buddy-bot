@@ -51,6 +51,7 @@ MENU = ReplyKeyboardMarkup(
      [KeyboardButton(BTN_EX), KeyboardButton(BTN_AN)],
      [KeyboardButton(BTN_SET)]],
     resize_keyboard=True,
+    input_field_placeholder="💬 Напишите вопрос по учёбе — я отвечу",
 )
 
 WEEKDAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
@@ -645,6 +646,8 @@ async def on_group(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
 
+💬 <b>Мне можно просто писать</b>, как в обычном чате: «объясни производные», «как начать эссе», «проверь мой код», «что такое TCP». Можно присылать фото и PDF. Отвечу как репетитор.
+
 {BTN_TODAY} /today — что сегодня, что просрочено, что на ближайшие 3 дня
 {BTN_DL} /deadlines — все дедлайны на 2 недели (/deadlines 30 — на 30 дней)
 {BTN_GRADES} /grades — оценки по курсам и последние оценённые работы
@@ -696,7 +699,8 @@ async def try_connect(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tok: str) 
     ctx.user_data.pop("await_token", None)
     await ctx.bot.send_message(chat, f"✅ Canvas подключён: {me.get('name', '')}. Сообщение с токеном я удалил.\n\n"
                                      "Попробуйте «📅 Сегодня» или «📊 Оценки». Уведомления о новых оценках начнут приходить "
-                                     "в течение получаса (уже выставленные оценки бот просто запомнит).",
+                                     "в течение получаса (уже выставленные оценки бот просто запомнит).\n\n"
+                                     "💬 А ещё мне можно просто написать вопрос по учёбе или прислать фото задания — я отвечу.",
                                reply_markup=MENU)
     if not db.get(update.effective_user.id).get("group_no"):
         await ctx.bot.send_message(chat, "И ещё: в какой вы группе? Это нужно для расписания экзаменов.", reply_markup=group_picker())
@@ -1219,6 +1223,14 @@ async def post_init(app: Application) -> None:
         BotCommand("disconnect", "Отключить Canvas и удалить данные"),
         BotCommand("help", "Помощь"),
     ])
+    try:  # текст, который видят до нажатия Start, и в профиле бота
+        await app.bot.set_my_description(
+            "Помощник по учёбе в Canvas: дедлайны, оценки, GPA, посещаемость, расписание экзаменов "
+            "и уведомления о новых оценках.\n\n💬 Боту можно просто писать вопросы по учёбе — он объяснит тему, "
+            "поможет с планом задания и проверит решение (без списывания).")
+        await app.bot.set_my_short_description("Дедлайны, оценки, GPA и экзамены из Canvas. Просто напишите вопрос — отвечу 💬")
+    except Exception as e:
+        log.warning("Описание бота не обновлено: %s", e)
     log.info("Пользователей с подключённым Canvas: %s", len(db.all_connected()))
     app.bot_data["bg"] = [asyncio.create_task(grades_loop(app)), asyncio.create_task(morning_loop(app))]
 
