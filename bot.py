@@ -47,15 +47,19 @@ MAX_HISTORY = 24  # сообщений диалога с репетитором 
 BTN_TODAY, BTN_DL, BTN_GRADES, BTN_HW, BTN_AN = "📅 Сегодня", "⏰ Дедлайны", "📊 Оценки", "📚 Домашка", "🧠 Анализ учёбы"
 BTN_GPA, BTN_ATT, BTN_SET, BTN_EX = "🎓 GPA", "🙋 Посещаемость", "⚙️ Настройки", "📝 Экзамены"
 BTN_CAL = "🗓 Календарь"
+BTN_IDEA = "💡 Предложить идею"
+IDEAS_PER_DAY = 5
 MENU = ReplyKeyboardMarkup(
     [[KeyboardButton(BTN_TODAY), KeyboardButton(BTN_DL)],
      [KeyboardButton(BTN_GRADES), KeyboardButton(BTN_HW)],
      [KeyboardButton(BTN_GPA), KeyboardButton(BTN_ATT)],
      [KeyboardButton(BTN_EX), KeyboardButton(BTN_AN)],
-     [KeyboardButton(BTN_CAL), KeyboardButton(BTN_SET)]],
+     [KeyboardButton(BTN_CAL), KeyboardButton(BTN_SET)],
+     [KeyboardButton(BTN_IDEA)]],
     resize_keyboard=True,
     input_field_placeholder="💬 Напишите вопрос по учёбе — я отвечу",
 )
+MENU_BUTTONS = {b.text for row in MENU.keyboard for b in row}
 
 WEEKDAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 TYPE_ICON = {"assignment": "📝", "quiz": "❓", "discussion_topic": "💬", "calendar_event": "📌",
@@ -159,6 +163,8 @@ def guard(fn=None, *, need_canvas: bool = True):
         if user.get("blocked"):
             return
         ctx.user_data["_user"] = user
+        if msg and msg.text and msg.text.startswith("/") and fn.__name__ != "cmd_idea":
+            ctx.user_data.pop("await_idea", None)  # другая команда отменяет ожидание идеи
         ctx.user_data["_tok"] = db.token(user) if user.get("token_ok") else None
         if need_canvas and not ctx.user_data["_tok"]:
             if update.callback_query:
@@ -721,6 +727,7 @@ HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
 {BTN_HW} /hw — выбрать задание и разобрать его с репетитором
 {BTN_EX} /exams — расписание экзаменов вашей группы
 {BTN_CAL} /calendar — академический календарь: сроки Add/Drop/Withdrawal, мидтермы, каникулы, праздники
+{BTN_IDEA} /idea — предложить, что добавить в бота
 {BTN_AN} /analyze — разбор учёбы: где риск, что делать в первую очередь
 /new — начать новый разговор с репетитором
 {BTN_SET} /settings — утренний план (вкл/выкл, время), уведомления об оценках, Canvas
@@ -960,7 +967,7 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
              f"Вопросов к ИИ сегодня: {ai_today} (лимит {DAILY_AI_LIMIT or '∞'}/чел.)\n", "<b>Самые активные (всего вопросов):</b>"]
     lines += [f"• <code>{u['tg_id']}</code> @{esc(u.get('tg_name'))} {esc(u.get('canvas_name') or '')} — {u.get('ai_total') or 0}"
               + (" ⛔" if u.get("blocked") else "") for u in top]
-    lines.append("\n/block ID — заблокировать, /unblock ID — разблокировать")
+    lines.append("\n/block ID — заблокировать, /unblock ID — разблокировать\n/ideas — идеи студентов, /reply ID текст — ответить")
     await send(ctx.bot, update.effective_chat.id, "\n".join(lines))
 
 
@@ -1274,9 +1281,91 @@ async def ask_tutor(update: Update, ctx: ContextTypes.DEFAULT_TYPE, content: lis
     await send(ctx.bot, chat, answer)
 
 
+# ---------------------------------------------------------------- идеи от студентов
+IDEA_ASK = ("💡 <b>Что добавить в бота?</b>\n\nНапишите идею одним сообщением: новая функция, что неудобно, что сломалось. "
+            "Её прочитает автор бота.")
+
+
+@guard(need_canvas=False)
+async def cmd_idea(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    text = " ".join(ctx.args or []).strip()
+    if text:
+        await save_idea(update, ctx, text)
+        return
+    ctx.user_data["await_idea"] = True
+    await send(ctx.bot, update.effective_chat.id, IDEA_ASK,
+               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена", callback_data="idea:cancel")]]))
+
+
+@guard(need_canvas=False)
+async def on_idea_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    ctx.user_data.pop("await_idea", None)
+    await q.edit_message_text("Хорошо, отменил. Если появится идея, нажмите «💡 Предложить идею».")
+
+
+async def save_idea(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    ctx.user_data.pop("await_idea", None)
+    u = update.effective_user
+    if db.ideas_today(u.id) >= IDEAS_PER_DAY and u.id not in ADMINS:
+        await update.effective_message.reply_text(f"Сегодня вы уже прислали {IDEAS_PER_DAY} идей, спасибо! Остальные можно завтра.")
+        return
+    idea_id = db.add_idea(u.id, text[:3000])
+    user = db.get(u.id) or {}
+    who = f"@{u.username}" if u.username else esc(u.full_name)
+    canvas_name = f" ({esc(user['canvas_name'])})" if user.get("canvas_name") else ""
+    group = f", {user['group_no']}-я группа" if user.get("group_no") else ""
+    msg = (f"💡 <b>Идея #{idea_id}</b> от {who}{canvas_name}{group}\n\n{esc(text[:3000])}\n\n"
+           f"<i>Ответить: /reply {u.id} текст</i>")
+    for admin in ADMINS:
+        try:
+            await send(ctx.bot, admin, msg)
+        except Exception:
+            log.exception("Не удалось отправить идею админу %s", admin)
+    await update.effective_message.reply_text("Спасибо! Идею получил и передал автору бота 🙌", reply_markup=MENU)
+
+
+async def cmd_ideas(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    ideas = db.last_ideas(20)
+    if not ideas:
+        await update.message.reply_text("Идей пока нет.")
+        return
+    lines = ["<b>💡 Последние идеи</b>"]
+    for i in ideas:
+        who = "@" + esc(i["tg_name"]) if i.get("tg_name") else str(i["tg_id"])
+        lines.append(f"\n<b>#{i['id']}</b> {esc(i['created_at'][:16])} {who} (<code>{i['tg_id']}</code>)\n{esc(i['text'][:500])}")
+    await send(ctx.bot, update.effective_chat.id, "\n".join(lines))
+
+
+async def cmd_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Админ отвечает студенту: /reply ID текст."""
+    if not is_admin(update):
+        return
+    if len(ctx.args or []) < 2 or not ctx.args[0].isdigit():
+        await update.message.reply_text("Формат: /reply ID текст")
+        return
+    text = " ".join(ctx.args[1:])
+    try:
+        await send(ctx.bot, int(ctx.args[0]), "✉️ <b>Ответ от автора бота</b>\n\n" + esc(text))
+        await update.message.reply_text("Отправлено.")
+    except Exception as e:
+        await update.message.reply_text(f"Не удалось отправить: {e}")
+
+
 @guard(need_canvas=False)
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     t = update.message.text.strip()
+    if t == BTN_IDEA:
+        ctx.args = []
+        await cmd_idea(update, ctx)
+        return
+    if ctx.user_data.get("await_idea") and t not in MENU_BUTTONS:
+        await save_idea(update, ctx, t)
+        return
+    ctx.user_data.pop("await_idea", None)
     m = re.search(canvas.TOKEN_RE, t)
     if m:
         await try_connect(update, ctx, m.group(0))
@@ -1346,6 +1435,7 @@ async def post_init(app: Application) -> None:
         BotCommand("hw", "Помощь с заданием"),
         BotCommand("exams", "Расписание экзаменов"),
         BotCommand("calendar", "Академический календарь"),
+        BotCommand("idea", "Предложить идею для бота"),
         BotCommand("analyze", "Анализ учёбы"),
         BotCommand("new", "Новый разговор"),
         BotCommand("settings", "Утренний план и уведомления"),
@@ -1393,6 +1483,10 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_ai, pattern=r"^ai:(on|off|cancel)$"))
     app.add_handler(CommandHandler(["exams", "exam"], cmd_exams))
     app.add_handler(CommandHandler(["calendar", "cal"], cmd_calendar))
+    app.add_handler(CommandHandler(["idea", "feedback"], cmd_idea))
+    app.add_handler(CallbackQueryHandler(on_idea_cancel, pattern=r"^idea:cancel$"))
+    app.add_handler(CommandHandler("ideas", cmd_ideas))
+    app.add_handler(CommandHandler("reply", cmd_reply))
     app.add_handler(CallbackQueryHandler(on_calendar, pattern=r"^cal:(fall|spring)$"))
     app.add_handler(CallbackQueryHandler(on_group, pattern=r"^grp:(\d|ask)$"))
     app.add_handler(CommandHandler("morning", cmd_morning))

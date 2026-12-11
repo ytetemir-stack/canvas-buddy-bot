@@ -10,7 +10,7 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 
 ## What's new
 
-**v1.2.0 (11 Dec 2026):** academic calendar 2026–27 with Kazakhstan holidays, reminders about key dates in the morning plan, and the Innotech GPA method with 2.0 / 3.0 thresholds.
+**v1.2.0 (11 Dec 2026):** academic calendar 2026–27 with Kazakhstan holidays, a “Suggest an idea” button, reminders about key dates in the morning plan, and the Innotech GPA method with 2.0 / 3.0 thresholds.
 
 **v1.1.1 (11 Dec 2026):** GPA follows the Innotech method (A=4, B=3, C=2, D=1, F=0) and shows the 2.0 diploma and 3.0 ASU-transfer thresholds.
 
@@ -27,6 +27,7 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 | ☀️ Morning plan | A daily digest at a time each student chooses (`/morning 07:30`) | no |
 | 🎓 GPA | Credit-weighted estimate the way Innotech calculates it: A = 4, B = 3, C = 2, D = 1, F = 0, GPA = Σ(points × credits) / Σ credits. It uses the course's own letter grade when Canvas has one and shows how far the student is from the 2.0 diploma minimum and the 3.0 needed to transfer to ASU | no |
 | 🗓 Calendar | Official academic calendar and national holidays; Add/Drop/Withdrawal deadlines, assessment windows, breaks and holidays show up in the morning plan | no |
+| 💡 Suggest an idea | Students send ideas and bug reports; they reach the admin in Telegram, who can answer with `/reply` | no |
 | 📝 Exams | Students pick their group (1–7) once; the bot shows that group's exam timetable (date, time, room, examiner) and flags exams today/tomorrow in the morning plan | no |
 | 🙋 Attendance | Attendance % per course, taken from Roll Call Attendance assignments | no |
 | 📚 Homework help | Pick an assignment; the bot pulls its description, rubric and due date from Canvas. It solves the task with you, writes and reviews code, makes a draft, explains the theory, or checks your solution (text, photo or PDF). Work overdue by more than a week is hidden behind a separate button | yes |
@@ -75,5 +76,5 @@ To use another university's Canvas, set `CANVAS_URL` in `.env`. All settings are
 
 ## Commands
 
-`/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/exams` · `/calendar` · `/hw` · `/analyze` · `/new` · `/settings` (⚙️ menu: morning plan on/off and time, grade alerts, Canvas connection) · `/morning HH:MM|off` · `/connect` · `/disconnect`
-Admin: `/stats` · `/block ID` · `/unblock ID`
+`/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/exams` · `/calendar` · `/idea` · `/hw` · `/analyze` · `/new` · `/settings` (⚙️ menu: morning plan on/off and time, grade alerts, Canvas connection) · `/morning HH:MM|off` · `/connect` · `/disconnect`
+Admin: `/stats` · `/ideas` · `/reply ID text` · `/block ID` · `/unblock ID`

@@ -49,6 +49,12 @@ def init() -> None:
         blocked INTEGER DEFAULT 0,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS ideas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tg_id INTEGER,
+        text TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
     """)
     cols = {r[1] for r in _conn.execute("PRAGMA table_info(users)")}
     if "group_no" not in cols:  # миграция для старых баз
@@ -133,3 +139,23 @@ def ai_used_today(user: dict, today: str) -> int:
 def ai_inc(tg_id: int, today: str) -> None:
     _exec("UPDATE users SET ai_count = CASE WHEN ai_day=? THEN ai_count+1 ELSE 1 END, ai_day=?, "
           "ai_total=ai_total+1 WHERE tg_id=?", (today, today, tg_id))
+
+
+def add_idea(tg_id: int, text: str) -> int:
+    with _lock:
+        cur = _conn.execute("INSERT INTO ideas(tg_id, text) VALUES(?, ?)", (tg_id, text))
+        _conn.commit()
+        return cur.lastrowid
+
+
+def ideas_today(tg_id: int) -> int:
+    with _lock:
+        return _conn.execute("SELECT COUNT(*) FROM ideas WHERE tg_id=? AND date(created_at)=date('now')",
+                             (tg_id,)).fetchone()[0]
+
+
+def last_ideas(n: int = 20) -> list[dict]:
+    with _lock:
+        rows = _conn.execute("SELECT i.*, u.tg_name, u.canvas_name FROM ideas i LEFT JOIN users u ON u.tg_id=i.tg_id "
+                             "ORDER BY i.id DESC LIMIT ?", (n,)).fetchall()
+    return [dict(r) for r in rows]
