@@ -6,7 +6,7 @@
 
 **Try it:** [@canvas_buddy_kz_bot](https://t.me/canvas_buddy_kz_bot) (for students on Innotech's Canvas)
 
-Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each student connects their own Canvas account. The bot then shows today's work and upcoming deadlines, tracks grades and messages the student when a new grade or teacher comment appears, estimates GPA, and reports attendance. It also has an AI tutor built on Claude, which helps with homework while following academic-integrity rules.
+Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each student connects their own Canvas account. The bot then shows today's work and upcoming deadlines, tracks grades and messages the student when a new grade or teacher comment appears, estimates GPA, and reports attendance. It also has an AI assistant built on Claude: students can simply message the bot and it solves problems, writes and reviews code, drafts work and explains each step.
 
 ## Features
 
@@ -23,8 +23,8 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 | 📚 Homework tutor | Pick an assignment; the bot pulls its description, rubric and due date from Canvas. It can break down the task, plan the work, explain the theory, or review your solution (text, photo or PDF) | yes |
 | 🧠 Study analysis | Where you're at risk and what to do first this week, based on grades and deadlines | yes |
 
-### Academic integrity by design
-The tutor explains, gives hints one step at a time, and reviews the student's own work. It will **not** write work to be submitted, answer questions from quizzes or exams that are still open (once the deadline passes it helps go through mistakes), paraphrase text to get past plagiarism or AI detectors, or invent sources. Open quizzes and exams are detected from Canvas metadata (`online_quiz`, `quiz_id`, due and lock dates) and from the assignment title.
+### AI use policy
+At Innotech AI is allowed in every class, so by default (`TUTOR_MODE=direct`) the assistant helps directly: it solves tasks, writes and checks code, prepares drafts and explains the steps. It still will **not** answer quizzes or exams that are still open in Canvas (it helps the student prepare instead), invent sources, or rewrite text to get past plagiarism detectors. Open quizzes and exams are detected from Canvas metadata (`online_quiz`, `quiz_id`, due and lock dates) and from the assignment title. For universities with stricter rules, `TUTOR_MODE=strict` switches to a tutor that only explains and gives hints, with a temporary `/ai` mode for classes where the teacher allows AI.
 
 ## Tech stack
 
@@ -43,7 +43,7 @@ bot.py      Telegram handlers, menus, per-user background jobs (grade polling, m
             GPA / attendance logic, AI rate limiting, admin commands
 canvas.py   Async Canvas REST client: pagination, error mapping (401 → token invalid), HTML → text
 db.py       SQLite storage; Fernet encryption of Canvas tokens
-tutor.py    Claude calls: tutor (system prompt with integrity rules + assignment context) and analysis
+tutor.py    Claude calls: tutor (system prompt with the AI use policy + assignment context) and analysis
 ```
 
 How it works:

@@ -39,6 +39,7 @@ DAILY_AI_LIMIT = int(os.environ.get("DAILY_AI_LIMIT", "10") or 0)
 TZ = timezone(timedelta(hours=float(os.environ.get("TZ_OFFSET", "5"))))
 GRADES_EVERY = max(10, int(os.environ.get("GRADES_CHECK_MINUTES", "30") or 30))
 CANVAS_PROFILE_URL = canvas.CANVAS_URL + "/profile/settings"
+AI_MODE_HOURS = float(os.environ.get("AI_MODE_HOURS", "2") or 2)  # на сколько включается режим «ИИ разрешён»
 OVERDUE_DAYS = int(os.environ.get("OVERDUE_DAYS", "7") or 7)  # просроченное больше чем на столько дней — не показываем
 MAX_HISTORY = 24  # сообщений диалога с репетитором в памяти
 
@@ -644,9 +645,15 @@ async def on_group(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ================================================================ команды
 
+TUTOR_NOTE = ("🧠 Помогаю напрямую: решаю задачи, пишу и проверяю код, делаю черновики, объясняю шаги, чтобы вы понимали, что сдаёте. "
+              "На открытые тесты и экзамены в Canvas ответы не даю — помогу подготовиться."
+              if tutor.MODE == "direct" else
+              "🎓 Репетитор объясняет, подсказывает и проверяет, но не пишет работу за вас и не даёт ответы на открытые тесты.\n"
+              "🟢 Если преподаватель разрешил ИИ на паре — включите /ai: на 2 часа буду помогать напрямую.")
+
 HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
 
-💬 <b>Мне можно просто писать</b>, как в обычном чате: «объясни производные», «как начать эссе», «проверь мой код», «что такое TCP». Можно присылать фото и PDF. Отвечу как репетитор.
+💬 <b>Мне можно просто писать</b>, как в обычном чате: «реши задачу», «объясни производные», «напиши черновик эссе», «проверь мой код». Можно присылать фото и PDF.
 
 {BTN_TODAY} /today — что сегодня, что просрочено, что на ближайшие 3 дня
 {BTN_DL} /deadlines — все дедлайны на 2 недели (/deadlines 30 — на 30 дней)
@@ -661,7 +668,7 @@ HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
 /connect, /disconnect — подключить или отключить свой Canvas
 
 Просто напишите вопрос (или пришлите фото/PDF своего решения) — ответит репетитор. Если выбрано задание через /hw, он учитывает его условие.
-🎓 Репетитор соблюдает академическую честность: объясняет, подсказывает и проверяет, но не пишет работу за вас, не даёт ответы на открытые тесты и экзамены и не помогает обходить антиплагиат.
+{TUTOR_NOTE}
 
 Сам бот присылает утренний план (по умолчанию в 08:00) и уведомления о новых оценках."""
 
@@ -716,6 +723,58 @@ async def cmd_disconnect(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"Сам токен можно удалить и в Canvas: {CANVAS_PROFILE_URL}\nПодключиться снова: /connect")
 
 
+def ai_mode_left(user: dict) -> int:
+    """Сколько минут ещё действует режим «преподаватель разрешил ИИ» (0 — выключен)."""
+    until = user.get("ai_mode_until") if user else None
+    if not until:
+        return 0
+    left = (datetime.fromisoformat(until) - datetime.now(timezone.utc)).total_seconds()
+    return max(0, int(left // 60) + (1 if left % 60 else 0)) if left > 0 else 0
+
+
+AI_CONFIRM = (f"🟢 <b>Режим «Преподаватель разрешил ИИ»</b>\n\n"
+              f"Включайте его, только если преподаватель <b>прямо разрешил</b> использовать ИИ на этой паре или работе. "
+              f"Тогда я буду помогать напрямую: решения, код, черновики, а не только подсказки.\n\n"
+              f"• Режим сам выключится через {AI_MODE_HOURS:g} ч.\n"
+              "• На открытые тесты и экзамены он не действует.\n"
+              "• Ответственность за честное использование — на вас. Если преподаватель просит, укажите, что пользовались ИИ.")
+
+
+@guard(need_canvas=False)
+async def cmd_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    left = ai_mode_left(ctx.user_data["_user"])
+    if left:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⛔ Выключить сейчас", callback_data="ai:off")]])
+        await send(ctx.bot, update.effective_chat.id, f"🟢 Режим «ИИ разрешён» включён, осталось {left} мин.", reply_markup=kb)
+        return
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да, преподаватель разрешил", callback_data="ai:on")],
+                               [InlineKeyboardButton("Отмена", callback_data="ai:cancel")]])
+    await send(ctx.bot, update.effective_chat.id, AI_CONFIRM, reply_markup=kb)
+
+
+@guard(need_canvas=False)
+async def on_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = update.effective_user.id
+    action = q.data.split(":")[1]
+    if action == "on":
+        until = datetime.now(timezone.utc) + timedelta(hours=AI_MODE_HOURS)
+        db.set_field(uid, "ai_mode_until", until.isoformat())
+        log.info("AI-режим включён пользователем %s до %s", uid, until.isoformat())
+        text = (f"🟢 Режим включён до {until.astimezone(TZ):%H:%M}. Пишите задание — помогу напрямую.\n"
+                "Выключить раньше: /ai")
+    elif action == "off":
+        db.set_field(uid, "ai_mode_until", None)
+        text = "⚪️ Режим выключен. Снова объясняю и подсказываю, без готовых решений."
+    else:
+        text = "Ок, остаёмся в обычном режиме."
+    try:
+        await q.edit_message_text(text)
+    except BadRequest:
+        await q.message.reply_text(text)
+
+
 MORNING_TIMES = ["07:00", "07:30", "08:00", "08:30", "09:00"]
 
 
@@ -731,7 +790,9 @@ def settings_view(user: dict) -> tuple[str, InlineKeyboardMarkup]:
             f"🔔 Уведомления о новых оценках: <b>{'включены' if notify else 'выключены'}</b>\n"
             f"👥 Группа: <b>{str(user['group_no']) + '-я' if user.get('group_no') else 'не выбрана'}</b>\n"
             f"🎓 Canvas: <b>{'подключён — ' + esc(user.get('canvas_name') or '') if connected else 'не подключён'}</b>\n"
-            f"🧠 Вопросы к ИИ: <b>{limit}</b>\n\n"
+            f"🧠 Вопросы к ИИ: <b>{limit}</b>\n"
+            + (f"🟢 Режим «ИИ разрешён»: <b>{'включён, ещё ' + str(ai_mode_left(user)) + ' мин' if ai_mode_left(user) else 'выключен'}</b>\n"
+               if tutor.MODE != "direct" else "") + "\n"
             "Время плана — кнопками ниже или своё: <code>/morning 06:45</code>")
     times = [InlineKeyboardButton(("✅ " if t == m else "") + t, callback_data=f"set:t{t}") for t in MORNING_TIMES]
     rows = [
@@ -739,6 +800,8 @@ def settings_view(user: dict) -> tuple[str, InlineKeyboardMarkup]:
         times[:3], times[3:],
         [InlineKeyboardButton("🔕 Выключить уведомления об оценках" if notify else "🔔 Включить уведомления об оценках",
                               callback_data="set:notify")],
+    ] + ([[InlineKeyboardButton("⛔ Выключить режим «ИИ разрешён»" if ai_mode_left(user) else "🟢 Преподаватель разрешил ИИ",
+                                callback_data="ai:off" if ai_mode_left(user) else "set:ai")]] if tutor.MODE != "direct" else []) + [
         [InlineKeyboardButton("👥 Сменить группу" if user.get("group_no") else "👥 Выбрать группу", callback_data="grp:ask")],
         [InlineKeyboardButton("🔌 Отключить Canvas" if connected else "🔗 Подключить Canvas",
                               callback_data="set:disc" if connected else "set:conn")],
@@ -790,6 +853,12 @@ async def on_settings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         db.forget(uid)
         for k in ("history", "hw", "_tok"):
             ctx.user_data.pop(k, None)
+    elif action == "ai":
+        await q.answer()
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да, преподаватель разрешил", callback_data="ai:on")],
+                                   [InlineKeyboardButton("Отмена", callback_data="ai:cancel")]])
+        await send(ctx.bot, uid, AI_CONFIRM, reply_markup=kb)
+        return
     elif action == "open":
         await q.answer()
         text, kb = settings_view(db.get(uid))
@@ -1128,7 +1197,8 @@ async def ask_tutor(update: Update, ctx: ContextTypes.DEFAULT_TYPE, content: lis
     await typing(ctx, chat)
     hw = ctx.user_data.get("hw") or {}
     try:
-        answer = await tutor.tutor(history, hw.get("context", ""))
+        answer = await tutor.tutor(history, hw.get("context", ""),
+                                   ai_allowed=bool(ai_mode_left(db.get(update.effective_user.id))) and not hw.get("test_open"))
     except Exception:
         history.pop()
         raise
@@ -1227,7 +1297,7 @@ async def post_init(app: Application) -> None:
         await app.bot.set_my_description(
             "Помощник по учёбе в Canvas: дедлайны, оценки, GPA, посещаемость, расписание экзаменов "
             "и уведомления о новых оценках.\n\n💬 Боту можно просто писать вопросы по учёбе — он объяснит тему, "
-            "поможет с планом задания и проверит решение (без списывания).")
+            "решит задачу, поможет с кодом и проверит решение.")
         await app.bot.set_my_short_description("Дедлайны, оценки, GPA и экзамены из Canvas. Просто напишите вопрос — отвечу 💬")
     except Exception as e:
         log.warning("Описание бота не обновлено: %s", e)
@@ -1258,6 +1328,9 @@ def main() -> None:
     app.add_handler(CommandHandler("connect", cmd_connect))
     app.add_handler(CommandHandler("disconnect", cmd_disconnect))
     app.add_handler(CommandHandler("settings", cmd_settings))
+    if tutor.MODE != "direct":
+        app.add_handler(CommandHandler("ai", cmd_ai))
+    app.add_handler(CallbackQueryHandler(on_ai, pattern=r"^ai:(on|off|cancel)$"))
     app.add_handler(CommandHandler(["exams", "exam"], cmd_exams))
     app.add_handler(CallbackQueryHandler(on_group, pattern=r"^grp:(\d|ask)$"))
     app.add_handler(CommandHandler("morning", cmd_morning))
