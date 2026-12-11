@@ -74,6 +74,10 @@ docker run -d --name canvas-buddy --restart unless-stopped --env-file .env -v "$
 
 To use another university's Canvas, set `CANVAS_URL` in `.env`. All settings are documented in [.env.example](.env.example).
 
+### Auto-deploy
+
+Every push to `main` that touches the code runs [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml): it checks that the code compiles, copies the files to the server over SSH with a dedicated deploy key, and runs [`deploy/deploy.sh`](deploy/deploy.sh). The script backs up the current version, rebuilds the Docker image, recreates the container, waits for the bot to report "Application started" and rolls back to the previous image if it doesn't. `.env` and `data/` are never touched. Server address, user, key and host fingerprint live in GitHub Actions secrets (`SSH_HOST`, `SSH_USER`, `SSH_KEY`, `SSH_KNOWN_HOSTS`).
+
 ## Commands
 
 `/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/exams` · `/calendar` · `/idea` · `/hw` · `/analyze` · `/new` · `/settings` (⚙️ menu: morning plan on/off and time, grade alerts, Canvas connection) · `/morning HH:MM|off` · `/connect` · `/disconnect`

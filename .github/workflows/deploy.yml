@@ -1,0 +1,59 @@
+name: Deploy to server
+
+# При каждом пуше в main с изменениями кода: проверка, копирование на сервер по SSH и обновление бота.
+# Нужны секреты репозитория (Settings → Secrets and variables → Actions):
+#   SSH_HOST         адрес сервера
+#   SSH_USER         пользователь (например root)
+#   SSH_KEY          приватный deploy-ключ (отдельный, только для GitHub)
+#   SSH_KNOWN_HOSTS  строка из `ssh-keyscan <адрес>` (защита от подмены сервера)
+# Пока секретов нет, деплой просто пропускается.
+
+on:
+  push:
+    branches: [main]
+    paths: ["*.py", "requirements.txt", "Dockerfile", "deploy/**", ".github/workflows/deploy.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check that the code compiles
+        run: python -m py_compile *.py
+
+      - name: Skip if server secrets are not set
+        if: env.SSH_HOST == ''
+        run: echo "::warning::SSH_HOST is not set, deploy skipped"
+
+      - name: Set up SSH
+        if: env.SSH_HOST != ''
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "${{ secrets.SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          printf 'Host bot\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/deploy_key\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' \
+            "${{ secrets.SSH_HOST }}" "${{ secrets.SSH_USER }}" > ~/.ssh/config
+
+      - name: Copy files to the server
+        if: env.SSH_HOST != ''
+        run: |
+          ssh bot 'rm -rf ~/study-bot/.incoming && mkdir -p ~/study-bot/.incoming'
+          scp -q *.py requirements.txt Dockerfile .env.example deploy/deploy.sh bot:study-bot/.incoming/
+
+      - name: Update the bot (backup, build, restart, health check, rollback on failure)
+        if: env.SSH_HOST != ''
+        run: ssh bot "GITHUB_SHA=${GITHUB_SHA::7} bash ~/study-bot/.incoming/deploy.sh"

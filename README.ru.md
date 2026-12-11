@@ -53,3 +53,7 @@ docker run -d --name canvas-buddy --restart unless-stopped --env-file .env -v "$
 Все настройки с пояснениями лежат в [.env.example](.env.example): модель, дневной лимит ИИ, частота проверки оценок, шкала GPA.
 
 Стек: Python 3.12, python-telegram-bot 22, Canvas REST API (httpx), Claude API (Anthropic SDK), SQLite, cryptography (Fernet), Docker.
+
+## Автодеплой
+
+Каждый пуш в `main` с изменениями кода запускает [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml): GitHub проверяет, что код компилируется, по SSH (отдельным deploy-ключом) копирует файлы на сервер и запускает [`deploy/deploy.sh`](deploy/deploy.sh). Скрипт делает бэкап, пересобирает образ, пересоздаёт контейнер, ждёт «Application started» и, если бот не поднялся, откатывает на прошлую версию. `.env` и `data/` не трогаются. Адрес, пользователь, ключ и отпечаток сервера хранятся в секретах GitHub Actions (`SSH_HOST`, `SSH_USER`, `SSH_KEY`, `SSH_KNOWN_HOSTS`).
