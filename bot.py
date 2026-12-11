@@ -343,15 +343,39 @@ def course_key(c: dict) -> str:
     return str(c.get("course_code") or c.get("name") or c.get("id"))
 
 
+# Кредиты из учебного плана (код курса → кредиты). Дополнить/переопределить: CREDITS_MAP="IFT101:6,MAT210:5" в .env,
+# а каждый студент может поправить свои через /credits.
+DEFAULT_CREDITS = {
+    # 1 курс, 1 семестр
+    "INN101": 5, "INN102": 5, "CEE181": 6, "IFT101": 6, "HSE101": 6, "IFT103": 6,
+    # 1 курс, 2 семестр (IFT210 / CSE240 — элективы на выбор)
+    "IFT166": 6, "COM225": 6, "INN109": 6, "INN111": 6, "INN103": 5, "IFT210": 6, "CSE240": 6,
+}
+for _pair in re.findall(r"([A-Za-z]+\s*\d+)\s*:\s*(\d+(?:\.\d+)?)", os.environ.get("CREDITS_MAP", "")):
+    DEFAULT_CREDITS[re.sub(r"\s+", "", _pair[0]).upper()] = float(_pair[1])
+
+
+def plan_credits(c: dict) -> float | None:
+    """Кредиты курса по учебному плану: ищем код (IFT101, «IFT 101», «IFT-101-02») в коде или названии курса Canvas."""
+    hay = f"{c.get('course_code', '')} {c.get('name', '')}".upper()
+    for code, cr in DEFAULT_CREDITS.items():
+        letters, digits = re.match(r"([A-Z]+)(\d+)", code).groups()
+        if re.search(rf"(?<![A-Z]){letters}[\s\-_.]*{digits}(?!\d)", hay):
+            return cr
+    return None
+
+
 def gpa_rows(cs: list[dict], credits: dict) -> tuple[list[dict], float | None, bool]:
-    """Строки по курсам и средний GPA. Третий элемент — заданы ли кредиты хоть у одного курса."""
-    has_credits = bool(credits)
+    """Строки по курсам и средний GPA. Третий элемент — известны ли кредиты хоть у одного курса.
+    Порядок: кредиты студента (/credits) → учебный план → без кредитов (тогда все курсы с равным весом)."""
+    known = {course_key(c): credits.get(course_key(c), plan_credits(c)) for c in cs}
+    has_credits = any(v for v in known.values())
     rows = []
     for c in cs:
         e = enrollment(c)
         pct = e.get("computed_current_score")
         key = course_key(c)
-        cr = credits.get(key, None if has_credits else 1)
+        cr = known[key] if has_credits else 1
         row = {"name": c.get("name"), "key": key, "pct": pct, "credits": cr}
         if pct is not None:
             row["letter"], row["points"] = to_letter(pct)
@@ -826,10 +850,16 @@ async def cmd_credits(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     for c in cs:
         k = course_key(c)
         v = credits.get(k)
-        lines.append(f"• <code>{esc(k)}</code> — {esc(c.get('name'))}: <b>{'не задано' if v is None else format(v, 'g')}</b>")
+        if v is not None:
+            val = f"{v:g} (ваше)"
+        elif plan_credits(c) is not None:
+            val = f"{plan_credits(c):g} (по учебному плану)"
+        else:
+            val = "не задано"
+        lines.append(f"• <code>{esc(k)}</code> — {esc(c.get('name'))}: <b>{val}</b>")
     lines.append("\nЗадать: <code>/credits КОД 5</code> · не учитывать курс: <code>/credits КОД 0</code> · сбросить: <code>/credits reset</code>")
     if credits:
-        lines.append("<i>Если кредиты заданы хотя бы у одного курса, курсы без кредитов в GPA не входят.</i>")
+        lines.append("<i>Курсы без кредитов в GPA не входят.</i>")
     await send(ctx.bot, update.effective_chat.id, "\n".join(lines))
 
 
