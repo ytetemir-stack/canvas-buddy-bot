@@ -7,6 +7,12 @@
 - `deploy/harden-server.sh`: key-only SSH, ufw with only SSH open, fail2ban and automatic security updates, with a confirmation before each step.
 - README: honest threat model (what encryption at rest does and does not protect against).
 
+### Added
+- **CI**: every push and pull request runs `ruff` and a Docker image build (`.github/workflows/ci.yml`), with a status badge in the README.
+
+### Fixed
+- **GPA missed courses without a course code.** Canvas often has only a course name (frequently in English), so credits from the curriculum were not found and the course dropped out of the GPA. Credits are now also matched by course name (English, Russian and Kazakh keywords). A graded course that still isn't in the curriculum counts with the typical number of credits and is marked `кр.?` instead of being left out; orientation, advising, library and sandbox courses are excluded.
+
 ## v1.3.1 (2026-12-11)
 
 ### Security

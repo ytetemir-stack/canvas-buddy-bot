@@ -3,6 +3,8 @@
 [English](README.md) · **Русский**
 
 [![CI](https://github.com/ytetemir-stack/canvas-buddy-bot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ytetemir-stack/canvas-buddy-bot/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ytetemir-stack/canvas-buddy-bot)](https://github.com/ytetemir-stack/canvas-buddy-bot/releases)
+[![Telegram](https://img.shields.io/badge/Telegram-@canvas__buddy__kz__bot-26A5E4?logo=telegram&logoColor=white)](https://t.me/canvas_buddy_kz_bot)
 
 **Попробовать:** [@canvas_buddy_kz_bot](https://t.me/canvas_buddy_kz_bot) (для студентов Innotech)
 
@@ -10,13 +12,17 @@ Canvas Buddy — Telegram-бот для студентов, которые уч�
 
 ## Что нового
 
+**v1.3.2 (11.12.2026):** ключ шифрования токенов хранится в файле-секрете только для чтения, а не в `.env`; скрипт защиты сервера; модель угроз в README; CI на каждый пуш; исправлен GPA для курсов, у которых в Canvas нет кода.
+
+**v1.3.1 (11.12.2026):** защита от флуда, лимиты на `/connect` и ИИ-запросы, токены Canvas уходят только на хост вуза, `/privacy`, закрытый контейнер.
+
 **v1.3.0 (11.12.2026):** напоминания о дедлайнах, объявления и сообщения преподавателей в Telegram, «сколько нужно набрать», итог недели, поиск материалов курса и сдача домашки через бота.
 
-**v1.2.0 (11.12.2026):** академический календарь 2026–27 с праздниками РК, кнопка «Предложить идею», напоминания о важных датах в утреннем плане и GPA по методике Innotech с порогами 2.0 и 3.0.
+**v1.2.0 (11.12.2026):** академический календарь 2026–27 с праздниками РК, кнопка «Предложить идею», преподаватели группы, автодеплой и GPA по методике Innotech с порогами 2.0 и 3.0.
 
-**v1.1.1 (11.12.2026):** GPA считается по методике Innotech (A=4, B=3, C=2, D=1, F=0) и показывает пороги 2.0 для диплома и 3.0 для перевода в ASU.
+**v1.1.0 (11.12.2026):** меню настроек, расписание экзаменов по группам, GPA с реальными кредитами, старая просроченная домашка под кнопкой, ИИ помогает напрямую.
 
-**v1.1.0 (11.12.2026):** меню настроек, расписание экзаменов по группам, GPA с реальными кредитами, старая просроченная домашка под кнопкой, ИИ помогает напрямую. Подробнее в [CHANGELOG.md](CHANGELOG.md).
+Вся история: [CHANGELOG.md](CHANGELOG.md) · [Релизы](https://github.com/ytetemir-stack/canvas-buddy-bot/releases)
 
 ## Возможности
 
