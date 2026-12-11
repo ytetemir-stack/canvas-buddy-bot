@@ -25,6 +25,7 @@ import canvas
 import db
 import academic
 import exams
+import teachers
 import tutor
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
@@ -48,6 +49,7 @@ BTN_TODAY, BTN_DL, BTN_GRADES, BTN_HW, BTN_AN = "📅 Сегодня", "⏰ Де
 BTN_GPA, BTN_ATT, BTN_SET, BTN_EX = "🎓 GPA", "🙋 Посещаемость", "⚙️ Настройки", "📝 Экзамены"
 BTN_CAL = "🗓 Календарь"
 BTN_IDEA = "💡 Предложить идею"
+BTN_TEACH = "👩‍🏫 Преподаватели"
 IDEAS_PER_DAY = 5
 MENU = ReplyKeyboardMarkup(
     [[KeyboardButton(BTN_TODAY), KeyboardButton(BTN_DL)],
@@ -55,7 +57,7 @@ MENU = ReplyKeyboardMarkup(
      [KeyboardButton(BTN_GPA), KeyboardButton(BTN_ATT)],
      [KeyboardButton(BTN_EX), KeyboardButton(BTN_AN)],
      [KeyboardButton(BTN_CAL), KeyboardButton(BTN_SET)],
-     [KeyboardButton(BTN_IDEA)]],
+     [KeyboardButton(BTN_TEACH), KeyboardButton(BTN_IDEA)]],
     resize_keyboard=True,
     input_field_placeholder="💬 Напишите вопрос по учёбе — я отвечу",
 )
@@ -707,6 +709,47 @@ async def on_group(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await send(ctx.bot, update.effective_chat.id, exams_text(group))
 
 
+def teachers_text(group: int) -> str:
+    lines = [f"<b>👩‍🏫 Преподаватели {group}-й группы</b>", ""]
+    missing = False
+    for item in teachers.for_group(group):
+        lines.append(f"<b>{esc(item['subject'])}</b>")
+        for name, email in item["teachers"]:
+            if email:
+                lines.append(f"• {esc(name)} — {email}")
+            else:
+                missing = True
+                lines.append(f"• {esc(name)} — <i>почта пока не добавлена</i>")
+        lines.append("")
+    if missing:
+        lines.append("<i>Знаете почту, которой нет? Пришлите через «💡 Предложить идею», добавлю.</i>")
+    lines.append("<i>Нажмите на почту, чтобы написать письмо. В письме укажите ФИО, группу и предмет.</i>")
+    return "\n".join(lines)
+
+
+@guard(need_canvas=False)
+async def cmd_teachers(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    group = ctx.user_data["_user"].get("group_no")
+    if not group:
+        await update.effective_message.reply_text("В какой вы группе?", reply_markup=group_picker("grpt"))
+        return
+    await send(ctx.bot, update.effective_chat.id, teachers_text(group),
+               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("👥 Сменить группу", callback_data="grp:ask")]]))
+
+
+@guard(need_canvas=False)
+async def on_group_teachers(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    group = int(q.data.split(":")[1])
+    db.set_field(update.effective_user.id, "group_no", group)
+    try:
+        await q.edit_message_text(f"✅ Ваша группа: {group}-я")
+    except BadRequest:
+        pass
+    await send(ctx.bot, update.effective_chat.id, teachers_text(group))
+
+
 # ================================================================ команды
 
 TUTOR_NOTE = ("🧠 Помогаю напрямую: решаю задачи, пишу и проверяю код, делаю черновики, объясняю шаги, чтобы вы понимали, что сдаёте. "
@@ -727,6 +770,7 @@ HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
 {BTN_HW} /hw — выбрать задание и разобрать его с репетитором
 {BTN_EX} /exams — расписание экзаменов вашей группы
 {BTN_CAL} /calendar — академический календарь: сроки Add/Drop/Withdrawal, мидтермы, каникулы, праздники
+{BTN_TEACH} /teachers — преподаватели вашей группы и их почты
 {BTN_IDEA} /idea — предложить, что добавить в бота
 {BTN_AN} /analyze — разбор учёбы: где риск, что делать в первую очередь
 /new — начать новый разговор с репетитором
@@ -1358,6 +1402,10 @@ async def cmd_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard(need_canvas=False)
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     t = update.message.text.strip()
+    if t == BTN_TEACH:
+        ctx.user_data.pop("await_idea", None)
+        await cmd_teachers(update, ctx)
+        return
     if t == BTN_IDEA:
         ctx.args = []
         await cmd_idea(update, ctx)
@@ -1435,6 +1483,7 @@ async def post_init(app: Application) -> None:
         BotCommand("hw", "Помощь с заданием"),
         BotCommand("exams", "Расписание экзаменов"),
         BotCommand("calendar", "Академический календарь"),
+        BotCommand("teachers", "Преподаватели и их почты"),
         BotCommand("idea", "Предложить идею для бота"),
         BotCommand("analyze", "Анализ учёбы"),
         BotCommand("new", "Новый разговор"),
@@ -1483,6 +1532,8 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_ai, pattern=r"^ai:(on|off|cancel)$"))
     app.add_handler(CommandHandler(["exams", "exam"], cmd_exams))
     app.add_handler(CommandHandler(["calendar", "cal"], cmd_calendar))
+    app.add_handler(CommandHandler(["teachers", "teacher"], cmd_teachers))
+    app.add_handler(CallbackQueryHandler(on_group_teachers, pattern=r"^grpt:\d$"))
     app.add_handler(CommandHandler(["idea", "feedback"], cmd_idea))
     app.add_handler(CallbackQueryHandler(on_idea_cancel, pattern=r"^idea:cancel$"))
     app.add_handler(CommandHandler("ideas", cmd_ideas))

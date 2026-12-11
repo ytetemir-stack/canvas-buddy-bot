@@ -5,6 +5,7 @@
 ### Added
 - **🗓 Academic calendar** (`/calendar`, menu button): the official Innotech 2026–27 calendar and Kazakhstan national holidays, by semester, with past dates crossed out. The morning plan and `/today` remind about Add/Drop/Withdrawal deadlines (3 days ahead), assessment windows (a week ahead), holidays with no classes, and breaks.
 - **💡 Suggest an idea** (`/idea`, menu button): students send feature ideas or bug reports; they go straight to the admins in Telegram and are stored. Admin commands `/ideas` (latest ideas) and `/reply ID text` (answer a student). Up to 5 ideas per student per day.
+- **👩‍🏫 Teachers** (`/teachers`, menu button): each group's teachers by subject (taken from the exam timetable) with their university emails.
 - **🚀 Auto-deploy**: GitHub Actions deploys every push to `main` to the server over SSH, with a backup, health check and automatic rollback.
 
 ### Changed

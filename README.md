@@ -27,6 +27,7 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 | ☀️ Morning plan | A daily digest at a time each student chooses (`/morning 07:30`) | no |
 | 🎓 GPA | Credit-weighted estimate the way Innotech calculates it: A = 4, B = 3, C = 2, D = 1, F = 0, GPA = Σ(points × credits) / Σ credits. It uses the course's own letter grade when Canvas has one and shows how far the student is from the 2.0 diploma minimum and the 3.0 needed to transfer to ASU | no |
 | 🗓 Calendar | Official academic calendar and national holidays; Add/Drop/Withdrawal deadlines, assessment windows, breaks and holidays show up in the morning plan | no |
+| 👩‍🏫 Teachers | The student's group teachers by subject with their emails | no |
 | 💡 Suggest an idea | Students send ideas and bug reports; they reach the admin in Telegram, who can answer with `/reply` | no |
 | 📝 Exams | Students pick their group (1–7) once; the bot shows that group's exam timetable (date, time, room, examiner) and flags exams today/tomorrow in the morning plan | no |
 | 🙋 Attendance | Attendance % per course, taken from Roll Call Attendance assignments | no |
@@ -51,6 +52,7 @@ At Innotech AI is allowed in every class, so by default (`TUTOR_MODE=direct`) th
 ```
 exams.py    Exam session timetable (per group), updated each session
 academic.py Academic calendar and national holidays, updated each year
+teachers.py Teacher emails per group, matched to the exam timetable
 bot.py      Telegram handlers, menus, per-user background jobs (grade polling, morning digest),
             GPA / attendance logic, AI rate limiting, admin commands
 canvas.py   Async Canvas REST client: pagination, error mapping (401 → token invalid), HTML → text
@@ -80,5 +82,5 @@ Every push to `main` that touches the code runs [`.github/workflows/deploy.yml`]
 
 ## Commands
 
-`/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/exams` · `/calendar` · `/idea` · `/hw` · `/analyze` · `/new` · `/settings` (⚙️ menu: morning plan on/off and time, grade alerts, Canvas connection) · `/morning HH:MM|off` · `/connect` · `/disconnect`
+`/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/exams` · `/calendar` · `/teachers` · `/idea` · `/hw` · `/analyze` · `/new` · `/settings` (⚙️ menu: morning plan on/off and time, grade alerts, Canvas connection) · `/morning HH:MM|off` · `/connect` · `/disconnect`
 Admin: `/stats` · `/ideas` · `/reply ID text` · `/block ID` · `/unblock ID`
