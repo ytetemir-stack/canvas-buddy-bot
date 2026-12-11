@@ -23,6 +23,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 
 import canvas
 import db
+import academic
 import exams
 import tutor
 
@@ -45,12 +46,13 @@ MAX_HISTORY = 24  # сообщений диалога с репетитором 
 
 BTN_TODAY, BTN_DL, BTN_GRADES, BTN_HW, BTN_AN = "📅 Сегодня", "⏰ Дедлайны", "📊 Оценки", "📚 Домашка", "🧠 Анализ учёбы"
 BTN_GPA, BTN_ATT, BTN_SET, BTN_EX = "🎓 GPA", "🙋 Посещаемость", "⚙️ Настройки", "📝 Экзамены"
+BTN_CAL = "🗓 Календарь"
 MENU = ReplyKeyboardMarkup(
     [[KeyboardButton(BTN_TODAY), KeyboardButton(BTN_DL)],
      [KeyboardButton(BTN_GRADES), KeyboardButton(BTN_HW)],
      [KeyboardButton(BTN_GPA), KeyboardButton(BTN_ATT)],
      [KeyboardButton(BTN_EX), KeyboardButton(BTN_AN)],
-     [KeyboardButton(BTN_SET)]],
+     [KeyboardButton(BTN_CAL), KeyboardButton(BTN_SET)]],
     resize_keyboard=True,
     input_field_placeholder="💬 Напишите вопрос по учёбе — я отвечу",
 )
@@ -622,15 +624,54 @@ def exams_soon(group: int | None, days: int = 1) -> list[dict]:
 
 
 def exams_banner(group: int | None) -> str:
-    soon = exams_soon(group)
-    if not soon:
-        return ""
+    """Шапка утреннего плана и /today: даты академ-календаря и экзамены группы на сегодня/завтра."""
     today = datetime.now(TZ).date()
-    lines = ["<b>📝 Экзамены</b>"]
-    for e in soon:
-        day = "сегодня" if e["date"] == today else "завтра"
-        lines.append(f"❗ <b>{day} {e['start']}</b> — {esc(e['subject'])}, {esc(e['room'])}")
-    return "\n".join(lines) + "\n\n"
+    out = ""
+    cal = academic.reminders(today)
+    if cal:
+        out += "<b>🗓 Календарь</b>\n" + "\n".join(cal) + "\n\n"
+    soon = exams_soon(group)
+    if soon:
+        lines = ["<b>📝 Экзамены</b>"]
+        for e in soon:
+            day = "сегодня" if e["date"] == today else "завтра"
+            lines.append(f"❗ <b>{day} {e['start']}</b> — {esc(e['subject'])}, {esc(e['room'])}")
+        out += "\n".join(lines) + "\n\n"
+    return out
+
+
+def calendar_text(sem: str) -> str:
+    today = datetime.now(TZ).date()
+    name = "Осень 2026" if sem == "fall" else "Весна 2027"
+    lines = [f"<b>🗓 {academic.YEAR_TITLE}: {name}</b>", ""]
+    for e in academic.semester_events(sem):
+        past = e["end"] < today
+        now = e["start"] <= today <= e["end"]
+        mark = "✅" if past else ("👉" if now else academic.ICON[e["kind"]])
+        row = f"{mark} <b>{academic.fmt_range(e)}</b> — {esc(e['title'])}"
+        lines.append(f"<s>{row}</s>" if past else row)
+    lines.append("\n<i>Мидтермы и финалы проходят на парах, на 8–9 и 15–16 неделях. "
+                 "Если праздник выпадает на выходной, отдыхаем в понедельник. Дата Курбан айта предварительная.</i>")
+    return "\n".join(lines)
+
+
+def calendar_kb(sem: str) -> InlineKeyboardMarkup:
+    other, label = ("spring", "➡️ Весна 2027") if sem == "fall" else ("fall", "⬅️ Осень 2026")
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=f"cal:{other}")]])
+
+
+@guard(need_canvas=False)
+async def cmd_calendar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    sem = academic.current_semester(datetime.now(TZ).date())
+    await send(ctx.bot, update.effective_chat.id, calendar_text(sem), reply_markup=calendar_kb(sem))
+
+
+@guard(need_canvas=False)
+async def on_calendar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    sem = q.data.split(":")[1]
+    await q.edit_message_text(calendar_text(sem), parse_mode=ParseMode.HTML, reply_markup=calendar_kb(sem))
 
 
 @guard(need_canvas=False)
@@ -679,6 +720,7 @@ HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
 {BTN_ATT} /attendance — посещаемость, если преподаватели ведут её в Canvas
 {BTN_HW} /hw — выбрать задание и разобрать его с репетитором
 {BTN_EX} /exams — расписание экзаменов вашей группы
+{BTN_CAL} /calendar — академический календарь: сроки Add/Drop/Withdrawal, мидтермы, каникулы, праздники
 {BTN_AN} /analyze — разбор учёбы: где риск, что делать в первую очередь
 /new — начать новый разговор с репетитором
 {BTN_SET} /settings — утренний план (вкл/выкл, время), уведомления об оценках, Canvas
@@ -1248,7 +1290,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     routes = {BTN_TODAY: cmd_today, BTN_DL: cmd_deadlines, BTN_GRADES: cmd_grades, BTN_HW: cmd_hw, BTN_AN: cmd_analyze,
               BTN_GPA: cmd_gpa, BTN_ATT: cmd_attendance, BTN_SET: cmd_settings,
-              BTN_EX: cmd_exams}
+              BTN_EX: cmd_exams, BTN_CAL: cmd_calendar}
     if t in routes:
         ctx.args = []
         await routes[t](update, ctx)
@@ -1303,6 +1345,7 @@ async def post_init(app: Application) -> None:
         BotCommand("credits", "Кредиты курсов для GPA"),
         BotCommand("hw", "Помощь с заданием"),
         BotCommand("exams", "Расписание экзаменов"),
+        BotCommand("calendar", "Академический календарь"),
         BotCommand("analyze", "Анализ учёбы"),
         BotCommand("new", "Новый разговор"),
         BotCommand("settings", "Утренний план и уведомления"),
@@ -1349,6 +1392,8 @@ def main() -> None:
         app.add_handler(CommandHandler("ai", cmd_ai))
     app.add_handler(CallbackQueryHandler(on_ai, pattern=r"^ai:(on|off|cancel)$"))
     app.add_handler(CommandHandler(["exams", "exam"], cmd_exams))
+    app.add_handler(CommandHandler(["calendar", "cal"], cmd_calendar))
+    app.add_handler(CallbackQueryHandler(on_calendar, pattern=r"^cal:(fall|spring)$"))
     app.add_handler(CallbackQueryHandler(on_group, pattern=r"^grp:(\d|ask)$"))
     app.add_handler(CommandHandler("morning", cmd_morning))
     app.add_handler(CommandHandler("stats", cmd_stats))

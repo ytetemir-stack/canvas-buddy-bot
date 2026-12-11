@@ -1,6 +1,9 @@
 # Changelog
 
-## v1.1.1 (2026-12-11)
+## v1.2.0 (2026-12-11)
+
+### Added
+- **🗓 Academic calendar** (`/calendar`, menu button): the official Innotech 2026–27 calendar and Kazakhstan national holidays, by semester, with past dates crossed out. The morning plan and `/today` remind about Add/Drop/Withdrawal deadlines (3 days ahead), assessment windows (a week ahead), holidays with no classes, and breaks.
 
 ### Changed
 - **🎓 GPA uses the Innotech method**: A = 4, B = 3, C = 2, D = 1, F = 0 (percent cutoffs 90/80/70/60), GPA = Σ(points × credits) / Σ credits. `/gpa` now shows the 2.0 diploma minimum and the 3.0 needed to transfer to ASU, and how much is missing. Thresholds are configurable (`GPA_DIPLOMA`, `GPA_ASU`).
