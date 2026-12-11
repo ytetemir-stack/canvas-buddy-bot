@@ -23,6 +23,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 
 import canvas
 import db
+import exams
 import tutor
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
@@ -41,12 +42,13 @@ CANVAS_PROFILE_URL = canvas.CANVAS_URL + "/profile/settings"
 MAX_HISTORY = 24  # сообщений диалога с репетитором в памяти
 
 BTN_TODAY, BTN_DL, BTN_GRADES, BTN_HW, BTN_AN = "📅 Сегодня", "⏰ Дедлайны", "📊 Оценки", "📚 Домашка", "🧠 Анализ учёбы"
-BTN_GPA, BTN_ATT, BTN_SET = "🎓 GPA", "🙋 Посещаемость", "⚙️ Настройки"
+BTN_GPA, BTN_ATT, BTN_SET, BTN_EX = "🎓 GPA", "🙋 Посещаемость", "⚙️ Настройки", "📝 Экзамены"
 MENU = ReplyKeyboardMarkup(
     [[KeyboardButton(BTN_TODAY), KeyboardButton(BTN_DL)],
      [KeyboardButton(BTN_GRADES), KeyboardButton(BTN_HW)],
      [KeyboardButton(BTN_GPA), KeyboardButton(BTN_ATT)],
-     [KeyboardButton(BTN_AN), KeyboardButton(BTN_SET)]],
+     [KeyboardButton(BTN_EX), KeyboardButton(BTN_AN)],
+     [KeyboardButton(BTN_SET)]],
     resize_keyboard=True,
 )
 
@@ -537,7 +539,8 @@ async def send_morning(app: Application, user: dict) -> None:
     if tok:
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔕 Не присылать план", callback_data="set:moff"),
                                     InlineKeyboardButton("⚙️ Настройки", callback_data="set:open")]])
-        await send(app.bot, user["tg_id"], "☀️ Доброе утро! План на сегодня:\n\n" + await today_text(tok), reply_markup=kb)
+        await send(app.bot, user["tg_id"], "☀️ Доброе утро! План на сегодня:\n\n" + exams_banner(user.get("group_no"))
+                   + await today_text(tok), reply_markup=kb)
 
 
 async def morning_loop(app: Application) -> None:
@@ -551,6 +554,92 @@ async def morning_loop(app: Application) -> None:
             await _for_user(app, u, send_morning)
 
 
+# ================================================================ экзамены
+
+def group_picker(prefix: str = "grp") -> InlineKeyboardMarkup:
+    b = [InlineKeyboardButton(f"{g}-я", callback_data=f"{prefix}:{g}") for g in exams.GROUPS]
+    return InlineKeyboardMarkup([b[:4], b[4:]])
+
+
+def days_word(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return "день"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return "дня"
+    return "дней"
+
+
+def exams_text(group: int) -> str:
+    today = datetime.now(TZ).date()
+    items = exams.for_group(group)
+    lines = [f"<b>📝 Расписание экзаменов — {group}-я группа</b>", f"<i>{esc(exams.SESSION_TITLE)}</i>"]
+    nxt = next((e for e in items if e["date"] >= today), None)
+    if nxt:
+        n = (nxt["date"] - today).days
+        when = "сегодня" if n == 0 else "завтра" if n == 1 else f"через {n} {days_word(n)}"
+        lines.append(f"Ближайший — <b>{when}</b>: {esc(nxt['subject'])}")
+    elif items:
+        lines.append("Сессия завершена 🎉")
+    cur = None
+    for e in items:
+        if e["date"] != cur:
+            cur = e["date"]
+            mark = " ✅" if cur < today else (" ⬅️ сегодня" if cur == today else "")
+            lines.append(f"\n<b>{WEEKDAYS[cur.weekday()].upper()}, {cur:%d.%m.%Y}</b>{mark}")
+        together = f" (вместе с {' и '.join(str(g) for g in e['together'])}-й группой)" if e["together"] and len(e["together"]) < 3 else ""
+        lines.append(f"🕘 <b>{e['start']}–{e['end']}</b> · {esc(e['subject'])}\n"
+                     f"     📍 {esc(e['room'])}{together}\n     👤 {esc(e['teacher'])}")
+    lines.append("\n<i>Сверяйтесь с официальным расписанием: оно может измениться. Сменить группу — ⚙️ Настройки.</i>")
+    return "\n".join(lines)
+
+
+def exams_soon(group: int | None, days: int = 1) -> list[dict]:
+    """Экзамены группы сегодня и в ближайшие `days` дней — для утреннего плана."""
+    if not group:
+        return []
+    today = datetime.now(TZ).date()
+    return [e for e in exams.for_group(group) if 0 <= (e["date"] - today).days <= days]
+
+
+def exams_banner(group: int | None) -> str:
+    soon = exams_soon(group)
+    if not soon:
+        return ""
+    today = datetime.now(TZ).date()
+    lines = ["<b>📝 Экзамены</b>"]
+    for e in soon:
+        day = "сегодня" if e["date"] == today else "завтра"
+        lines.append(f"❗ <b>{day} {e['start']}</b> — {esc(e['subject'])}, {esc(e['room'])}")
+    return "\n".join(lines) + "\n\n"
+
+
+@guard(need_canvas=False)
+async def cmd_exams(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    group = ctx.user_data["_user"].get("group_no")
+    if not group:
+        await update.effective_message.reply_text("В какой вы группе?", reply_markup=group_picker())
+        return
+    await send(ctx.bot, update.effective_chat.id, exams_text(group),
+               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("👥 Сменить группу", callback_data="grp:ask")]]))
+
+
+@guard(need_canvas=False)
+async def on_group(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    val = q.data.split(":")[1]
+    if val == "ask":
+        await q.message.reply_text("В какой вы группе?", reply_markup=group_picker())
+        return
+    group = int(val)
+    db.set_field(update.effective_user.id, "group_no", group)
+    try:
+        await q.edit_message_text(f"✅ Ваша группа: {group}-я")
+    except BadRequest:
+        pass
+    await send(ctx.bot, update.effective_chat.id, exams_text(group))
+
+
 # ================================================================ команды
 
 HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
@@ -561,6 +650,7 @@ HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
 {BTN_GPA} /gpa — прогноз GPA по текущим процентам (кредиты курсов: /credits)
 {BTN_ATT} /attendance — посещаемость, если преподаватели ведут её в Canvas
 {BTN_HW} /hw — выбрать задание и разобрать его с репетитором
+{BTN_EX} /exams — расписание экзаменов вашей группы
 {BTN_AN} /analyze — разбор учёбы: где риск, что делать в первую очередь
 /new — начать новый разговор с репетитором
 {BTN_SET} /settings — утренний план (вкл/выкл, время), уведомления об оценках, Canvas
@@ -607,6 +697,8 @@ async def try_connect(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tok: str) 
                                      "Попробуйте «📅 Сегодня» или «📊 Оценки». Уведомления о новых оценках начнут приходить "
                                      "в течение получаса (уже выставленные оценки бот просто запомнит).",
                                reply_markup=MENU)
+    if not db.get(update.effective_user.id).get("group_no"):
+        await ctx.bot.send_message(chat, "И ещё: в какой вы группе? Это нужно для расписания экзаменов.", reply_markup=group_picker())
 
 
 @guard(need_canvas=False)
@@ -632,6 +724,7 @@ def settings_view(user: dict) -> tuple[str, InlineKeyboardMarkup]:
     text = ("<b>⚙️ Настройки</b>\n\n"
             f"☀️ Утренний план: <b>{'каждый день в ' + esc(m) if m else 'выключен'}</b>\n"
             f"🔔 Уведомления о новых оценках: <b>{'включены' if notify else 'выключены'}</b>\n"
+            f"👥 Группа: <b>{str(user['group_no']) + '-я' if user.get('group_no') else 'не выбрана'}</b>\n"
             f"🎓 Canvas: <b>{'подключён — ' + esc(user.get('canvas_name') or '') if connected else 'не подключён'}</b>\n"
             f"🧠 Вопросы к ИИ: <b>{limit}</b>\n\n"
             "Время плана — кнопками ниже или своё: <code>/morning 06:45</code>")
@@ -641,6 +734,7 @@ def settings_view(user: dict) -> tuple[str, InlineKeyboardMarkup]:
         times[:3], times[3:],
         [InlineKeyboardButton("🔕 Выключить уведомления об оценках" if notify else "🔔 Включить уведомления об оценках",
                               callback_data="set:notify")],
+        [InlineKeyboardButton("👥 Сменить группу" if user.get("group_no") else "👥 Выбрать группу", callback_data="grp:ask")],
         [InlineKeyboardButton("🔌 Отключить Canvas" if connected else "🔗 Подключить Canvas",
                               callback_data="set:disc" if connected else "set:conn")],
     ]
@@ -753,7 +847,7 @@ async def cmd_block(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard
 async def cmd_today(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await typing(ctx, update.effective_chat.id)
-    await send(ctx.bot, update.effective_chat.id, await today_text(T(ctx)))
+    await send(ctx.bot, update.effective_chat.id, exams_banner(ctx.user_data["_user"].get("group_no")) + await today_text(T(ctx)))
 
 
 @guard
@@ -1018,7 +1112,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await send(ctx.bot, update.effective_chat.id, "Сначала подключите свой Canvas.\n\n" + CONNECT_HELP)
         return
     routes = {BTN_TODAY: cmd_today, BTN_DL: cmd_deadlines, BTN_GRADES: cmd_grades, BTN_HW: cmd_hw, BTN_AN: cmd_analyze,
-              BTN_GPA: cmd_gpa, BTN_ATT: cmd_attendance, BTN_SET: cmd_settings}
+              BTN_GPA: cmd_gpa, BTN_ATT: cmd_attendance, BTN_SET: cmd_settings,
+              BTN_EX: cmd_exams}
     if t in routes:
         ctx.args = []
         await routes[t](update, ctx)
@@ -1072,6 +1167,7 @@ async def post_init(app: Application) -> None:
         BotCommand("attendance", "Посещаемость"),
         BotCommand("credits", "Кредиты курсов для GPA"),
         BotCommand("hw", "Помощь с заданием"),
+        BotCommand("exams", "Расписание экзаменов"),
         BotCommand("analyze", "Анализ учёбы"),
         BotCommand("new", "Новый разговор"),
         BotCommand("settings", "Утренний план и уведомления"),
@@ -1106,6 +1202,8 @@ def main() -> None:
     app.add_handler(CommandHandler("connect", cmd_connect))
     app.add_handler(CommandHandler("disconnect", cmd_disconnect))
     app.add_handler(CommandHandler("settings", cmd_settings))
+    app.add_handler(CommandHandler(["exams", "exam"], cmd_exams))
+    app.add_handler(CallbackQueryHandler(on_group, pattern=r"^grp:(\d|ask)$"))
     app.add_handler(CommandHandler("morning", cmd_morning))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler(["block", "unblock"], cmd_block))

@@ -50,6 +50,9 @@ def init() -> None:
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
     """)
+    cols = {r[1] for r in _conn.execute("PRAGMA table_info(users)")}
+    if "group_no" not in cols:  # миграция для старых баз
+        _conn.execute("ALTER TABLE users ADD COLUMN group_no INTEGER")
     _conn.commit()
 
 
@@ -105,7 +108,7 @@ def forget(tg_id: int) -> None:
 
 
 def set_field(tg_id: int, field: str, value) -> None:
-    assert field in {"token_ok", "morning", "notify_grades", "blocked", "grades_initialized"}
+    assert field in {"token_ok", "morning", "notify_grades", "blocked", "grades_initialized", "group_no"}
     _exec(f"UPDATE users SET {field}=? WHERE tg_id=?", (value, tg_id))
 
 

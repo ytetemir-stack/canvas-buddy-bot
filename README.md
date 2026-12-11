@@ -18,6 +18,7 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 | 🔔 New grade alerts | Background polling. The student gets a message when a grade appears or changes, including the teacher's comment | no |
 | ☀️ Morning plan | A daily digest at a time each student chooses (`/morning 07:30`) | no |
 | 🎓 GPA | Estimate from current course percentages on the Kazakhstan credit-system scale (A = 4.0 … F = 0). It uses the course's own letter grade when Canvas has one, and course credits can be set per student with `/credits` | no |
+| 📝 Exams | Students pick their group (1–7) once; the bot shows that group's exam timetable (date, time, room, examiner) and flags exams today/tomorrow in the morning plan | no |
 | 🙋 Attendance | Attendance % per course, taken from Roll Call Attendance assignments | no |
 | 📚 Homework tutor | Pick an assignment; the bot pulls its description, rubric and due date from Canvas. It can break down the task, plan the work, explain the theory, or review your solution (text, photo or PDF) | yes |
 | 🧠 Study analysis | Where you're at risk and what to do first this week, based on grades and deadlines | yes |
@@ -37,6 +38,7 @@ The tutor explains, gives hints one step at a time, and reviews the student's ow
 ## Architecture
 
 ```
+exams.py    Exam session timetable (per group), updated each session
 bot.py      Telegram handlers, menus, per-user background jobs (grade polling, morning digest),
             GPA / attendance logic, AI rate limiting, admin commands
 canvas.py   Async Canvas REST client: pagination, error mapping (401 → token invalid), HTML → text
