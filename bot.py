@@ -39,6 +39,7 @@ DAILY_AI_LIMIT = int(os.environ.get("DAILY_AI_LIMIT", "10") or 0)
 TZ = timezone(timedelta(hours=float(os.environ.get("TZ_OFFSET", "5"))))
 GRADES_EVERY = max(10, int(os.environ.get("GRADES_CHECK_MINUTES", "30") or 30))
 CANVAS_PROFILE_URL = canvas.CANVAS_URL + "/profile/settings"
+OVERDUE_DAYS = int(os.environ.get("OVERDUE_DAYS", "60") or 60)  # насколько далеко назад искать несданные задания
 MAX_HISTORY = 24  # сообщений диалога с репетитором в памяти
 
 BTN_TODAY, BTN_DL, BTN_GRADES, BTN_HW, BTN_AN = "📅 Сегодня", "⏰ Дедлайны", "📊 Оценки", "📚 Домашка", "🧠 Анализ учёбы"
@@ -230,7 +231,7 @@ def needs_work(it: dict) -> bool:
 async def today_text(tok: str) -> str:
     now = datetime.now(TZ)
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    items = await canvas.planner(tok, start - timedelta(days=14), start + timedelta(days=4))
+    items = await canvas.planner(tok, start - timedelta(days=OVERDUE_DAYS), start + timedelta(days=4))
     def when(it):
         p = it.get("plannable") or {}
         return local(canvas.parse_dt(p.get("due_at") or p.get("todo_date") or it.get("plannable_date")))
@@ -968,8 +969,8 @@ async def cmd_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_hw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await typing(ctx, update.effective_chat.id)
     now = datetime.now(TZ)
-    items = await canvas.planner(T(ctx), now - timedelta(days=7), now + timedelta(days=21))
-    rows = []
+    items = await canvas.planner(T(ctx), now - timedelta(days=OVERDUE_DAYS), now + timedelta(days=21))
+    overdue, upcoming = [], []
     for it in items:
         if it.get("plannable_type") not in ("assignment", "quiz", "discussion_topic"):
             continue
@@ -977,14 +978,27 @@ async def cmd_hw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         aid = it.get("plannable_id") if it.get("plannable_type") == "assignment" else p.get("assignment_id")
         if not aid or not it.get("course_id"):
             continue
-        mark = "✅ " if is_done(it) else ""
         when = canvas.parse_dt(p.get("due_at") or it.get("plannable_date"))
-        label = f"{mark}{fmt_when(when)} · {p.get('title', '')}"[:60]
-        rows.append([InlineKeyboardButton(label, callback_data=f"hw:{it['course_id']}:{aid}")])
+        past = bool(when and when < now)
+        if past and is_done(it) and when < now - timedelta(days=7):
+            continue  # давно сданное не показываем
+        if past and not is_done(it):
+            overdue.append((when, f"❗ {fmt_when(when)} · {p.get('title', '')}", it, aid))
+        else:
+            upcoming.append((when or now, f"{'✅ ' if is_done(it) else ''}{fmt_when(when)} · {p.get('title', '')}", it, aid))
+    overdue.sort(key=lambda x: x[0])
+    upcoming.sort(key=lambda x: x[0])
+    shown = overdue[-15:]
+    rows = [[InlineKeyboardButton(label[:60], callback_data=f"hw:{it['course_id']}:{aid}")]
+            for _, label, it, aid in shown + upcoming[:30 - len(shown)]]
     if not rows:
-        await update.message.reply_text("Заданий на ближайшие 3 недели не нашёл. Можно просто задать вопрос текстом.")
+        await update.message.reply_text("Заданий на ближайшие 3 недели и несданных просроченных не нашёл. Можно просто задать вопрос текстом.")
         return
-    await update.message.reply_text("Выберите задание:", reply_markup=InlineKeyboardMarkup(rows[:30]))
+    head = "Выберите задание:"
+    if overdue:
+        head = (f"❗ Просрочено и не сдано: {len(overdue)} (за последние {OVERDUE_DAYS} дней), они сверху. "
+                "Проверьте в Canvas, принимает ли преподаватель сдачу с опозданием.\n\nВыберите задание:")
+    await update.message.reply_text(head, reply_markup=InlineKeyboardMarkup(rows))
 
 
 HW_ACTIONS = {
