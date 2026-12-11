@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.3.1 (2026-12-11)
+
+### Security
+- Flood protection: more than 20 messages a minute gets a warning, repeated flooding mutes the user for an hour and alerts the admin.
+- Up to 5 `/connect` attempts per hour; one AI question at a time per student and at most 5 parallel AI requests for the whole bot.
+- Canvas tokens are only ever sent to the university's Canvas host over HTTPS (checked on every request, download and upload redirect).
+- Size caps on text and files sent to the AI; `MAX_USERS` cap on registrations.
+- `/privacy`: what the bot stores, where data goes and how to delete it; the connect guide now recommends a token expiry date.
+- The container runs as an unprivileged user with a read-only filesystem, no capabilities, and memory/CPU/process limits; `data/` and `.env` permissions are tightened on deploy.
+
 ## v1.3.0 (2026-12-11)
 
 ### Added

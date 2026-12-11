@@ -9,6 +9,9 @@ APP="${APP:-$HOME/study-bot}"
 NAME="${NAME:-study-bot}"           # имя контейнера
 IMAGE="${IMAGE:-study-bot}"         # имя образа
 RUN_ARGS="${RUN_ARGS:---restart unless-stopped --env-file $APP/.env -v $APP/data:/app/data}"
+# Ограничения контейнера: память, процессор, только чтение кроме data, без повышения прав
+LIMITS="${LIMITS:---memory 512m --cpus 1 --pids-limit 200 --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL}"
+BOT_UID="${BOT_UID:-10001}"
 KEEP_BACKUPS="${KEEP_BACKUPS:-5}"
 # Свои параметры (если контейнер запускался иначе) можно задать в ~/study-bot/deploy.conf
 [ -f "$APP/deploy.conf" ] && . "$APP/deploy.conf"
@@ -30,7 +33,7 @@ docker image inspect "$IMAGE:latest" >/dev/null 2>&1 && docker tag "$IMAGE:lates
 run() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   # shellcheck disable=SC2086
-  docker run -d --name "$NAME" $RUN_ARGS "$1" >/dev/null
+  docker run -d --name "$NAME" $RUN_ARGS $LIMITS "$1" >/dev/null
 }
 
 healthy() {
@@ -47,12 +50,16 @@ rollback() {
   docker logs --tail 40 "$NAME" 2>&1 | grep -viE "token|key|secret" || true
   echo "Откатываю на прошлую версию…"
   (cd "$BK" && cp -a ./* "$APP"/)
-  if docker image inspect "$IMAGE:prev" >/dev/null 2>&1; then run "$IMAGE:prev"; fi
+  # старый образ работал от root — без ограничений на пользователя
+  if docker image inspect "$IMAGE:prev" >/dev/null 2>&1; then LIMITS="--memory 512m --cpus 1"; run "$IMAGE:prev"; fi
   exit 1
 }
 
 for f in $FILES; do cp "$IN/$f" "$APP/$f"; done
 cd "$APP"
+# бот в контейнере работает от пользователя $BOT_UID — ему нужен доступ к своей базе
+mkdir -p "$APP/data" && chown -R "$BOT_UID:$BOT_UID" "$APP/data" && chmod 700 "$APP/data"
+chmod 600 "$APP/.env" 2>/dev/null || true
 docker build -q -t "$IMAGE:latest" . || rollback
 run "$IMAGE:latest" || rollback
 healthy || rollback

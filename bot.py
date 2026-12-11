@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -37,6 +38,14 @@ BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 ADMINS = {int(x) for x in re.findall(r"\d+", os.environ.get("ADMIN_IDS", "") or os.environ.get("ALLOWED_USERS", ""))}
 # Если задан — только эти Telegram ID могут пользоваться ботом (закрытый режим). Пусто — открыт всем.
 WHITELIST = {int(x) for x in re.findall(r"\d+", os.environ.get("ONLY_USERS", ""))}
+# ---- защита от злоупотреблений
+RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", "20"))        # сообщений/нажатий в минуту от одного человека
+AUTOBLOCK_MIN = int(os.environ.get("AUTOBLOCK_MINUTES", "60"))  # на сколько отключать флудера
+MAX_USERS = int(os.environ.get("MAX_USERS", "500"))             # максимум зарегистрированных пользователей
+CONNECT_TRIES_PER_HOUR = 5
+AI_PARALLEL = int(os.environ.get("AI_PARALLEL", "5"))           # одновременных запросов к Claude на весь бот
+MAX_TEXT_FOR_AI = 6000                                          # символов в одном сообщении к ИИ
+MAX_FILE_FOR_AI = 10 * 1024 * 1024                              # файл к ИИ до 10 МБ
 DAILY_AI_LIMIT = int(os.environ.get("DAILY_AI_LIMIT", "20") or 0)
 TZ = timezone(timedelta(hours=float(os.environ.get("TZ_OFFSET", "5"))))
 GRADES_EVERY = max(10, int(os.environ.get("GRADES_CHECK_MINUTES", "30") or 30))
@@ -138,14 +147,58 @@ CONNECT_HELP = f"""<b>Как подключить Canvas</b> (1 минута)
 
 1. Откройте Canvas → <a href="{CANVAS_PROFILE_URL}">Аккаунт → Настройки</a>.
 2. Внизу раздела «Утверждённые интеграции» нажмите <b>«+ Новый маркер доступа»</b>.
-3. Назначение: <code>Canvas Buddy</code>, срок можно оставить пустым или поставить до конца семестра. Нажмите «Создать маркер».
+3. Назначение: <code>Canvas Buddy</code>. Срок действия лучше поставить до конца семестра (так безопаснее). Нажмите «Создать маркер».
 4. Скопируйте маркер (длинная строка вида <code>12345~AbCd…</code>) и пришлите его сюда одним сообщением.
 
-🔐 Токен хранится на сервере в зашифрованном виде и нужен только чтобы читать ваши курсы, задания и оценки. Сообщение с токеном бот сразу удалит из чата. Отключиться в любой момент: /disconnect, а сам токен можно удалить в тех же настройках Canvas."""
+🔐 Токен хранится на сервере в зашифрованном виде и нужен только чтобы читать ваши курсы, задания и оценки. Сообщение с токеном бот сразу удалит из чата. Отключиться в любой момент: /disconnect, а сам токен можно удалить в тех же настройках Canvas. Подробнее: /privacy"""
 
 
 def is_admin(update: Update) -> bool:
     return bool(update.effective_user and update.effective_user.id in ADMINS)
+
+
+_hits: dict[int, list[float]] = {}
+_strikes: dict[int, list[float]] = {}
+_muted: dict[int, float] = {}
+_ai_busy: set[int] = set()
+_ai_sem: asyncio.Semaphore | None = None
+
+
+def ai_sem() -> asyncio.Semaphore:
+    global _ai_sem
+    if _ai_sem is None:
+        _ai_sem = asyncio.Semaphore(AI_PARALLEL)
+    return _ai_sem
+
+
+def rate_check(uid: int) -> str:
+    """'ok' | 'slow' (предупредить) | 'drop' (молча игнорировать) | 'block' (только что отключён)."""
+    if uid in ADMINS:
+        return "ok"
+    now = time.monotonic()
+    if _muted.get(uid, 0) > now:
+        return "drop"
+    hits = [t for t in _hits.get(uid, []) if t > now - 60]
+    hits.append(now)
+    _hits[uid] = hits
+    if len(hits) <= RATE_PER_MIN:
+        return "ok"
+    if len(hits) == RATE_PER_MIN + 1:
+        strikes = [t for t in _strikes.get(uid, []) if t > now - 3600] + [now]
+        _strikes[uid] = strikes
+        if len(strikes) >= 3:
+            _muted[uid] = now + AUTOBLOCK_MIN * 60
+            return "block"
+        return "slow"
+    return "drop"
+
+
+async def notify_admins(bot, text: str) -> None:
+    for a in ADMINS:
+        try:
+            await send(bot, a, text)
+        except Exception:
+            pass
 
 
 def guard(fn=None, *, need_canvas: bool = True):
@@ -159,9 +212,31 @@ def guard(fn=None, *, need_canvas: bool = True):
         msg = update.effective_message
         if not u or not update.effective_chat or update.effective_chat.type != "private":
             return
+        rc = rate_check(u.id)
+        if rc != "ok":
+            if update.callback_query:
+                try:
+                    await update.callback_query.answer("Слишком часто, подождите минуту")
+                except Exception:
+                    pass
+            if rc == "slow" and msg:
+                await msg.reply_text("⏳ Слишком много сообщений подряд. Подождите минуту, пожалуйста.")
+            elif rc == "block":
+                if msg:
+                    await msg.reply_text(f"⛔ Бот временно не отвечает вам {AUTOBLOCK_MIN} мин из-за слишком частых сообщений.")
+                await notify_admins(ctx.bot, f"⛔ Автоблок на {AUTOBLOCK_MIN} мин за флуд: <code>{u.id}</code> "
+                                             f"@{esc(u.username or u.full_name or '')}. Навсегда: /block {u.id}")
+                log.warning("Автоблок за флуд: %s", u.id)
+            return
         if WHITELIST and u.id not in WHITELIST and u.id not in ADMINS:
             if msg:
                 await msg.reply_text(f"Бот пока работает в закрытом режиме. Ваш Telegram ID: {u.id}")
+            return
+        if not db.get(u.id) and u.id not in ADMINS and db.count_users() >= MAX_USERS:
+            if msg:
+                await msg.reply_text("Сейчас бот принял максимум пользователей. Попробуйте позже.")
+            if db.count_users() == MAX_USERS:
+                log.warning("Достигнут MAX_USERS=%s", MAX_USERS)
             return
         user = db.ensure(u.id, u.username or u.full_name or "")
         if user.get("blocked"):
@@ -1314,6 +1389,30 @@ async def on_group_teachers(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ================================================================ команды
 
+PRIVACY = f"""<b>🔐 Конфиденциальность</b>
+
+<b>Что хранит бот:</b> ваш Telegram ID и ник, токен Canvas (в зашифрованном виде), имя из Canvas, группу, настройки, \
+какие оценки и объявления вы уже видели (чтобы не присылать их дважды), счётчик вопросов к ИИ, ваши идеи.
+
+<b>Чего бот не хранит:</b> переписку с ИИ (она живёт только в памяти до перезапуска), файлы, которые вы присылаете, пароли.
+
+<b>Куда уходят данные:</b> запросы к Canvas идут только на {canvas.CANVAS_URL}. Вопросы и файлы, которые вы присылаете ИИ, \
+отправляются в Claude (Anthropic) для ответа. Больше никуда.
+
+<b>Как защищён токен:</b> сообщение с ним бот сразу удаляет, хранит его зашифрованным и никому не показывает. \
+Токен даёт доступ только к вашим собственным курсам. Совет: при создании токена в Canvas поставьте срок действия до конца семестра.
+
+<b>Как всё удалить:</b> /disconnect стирает токен и данные об оценках. А сам токен можно в любой момент удалить в Canvas: \
+Аккаунт → Настройки → Утверждённые интеграции. После этого у бота сразу пропадёт доступ.
+
+Код бота открыт: github.com/ytetemir-stack/canvas-buddy-bot"""
+
+
+@guard(need_canvas=False)
+async def cmd_privacy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await send(ctx.bot, update.effective_chat.id, PRIVACY)
+
+
 TUTOR_NOTE = ("🧠 Помогаю напрямую: решаю задачи, пишу и проверяю код, делаю черновики, объясняю шаги, чтобы вы понимали, что сдаёте. "
               "На открытые тесты и экзамены в Canvas ответы не даю — помогу подготовиться."
               if tutor.MODE == "direct" else
@@ -1336,6 +1435,7 @@ HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
 {BTN_FILES} /files — найти лекцию или файл курса и получить его прямо сюда
 {BTN_TEACH} /teachers — преподаватели вашей группы и их почты
 {BTN_IDEA} /idea — предложить, что добавить в бота
+🔐 /privacy — какие данные хранит бот и как их удалить
 {BTN_AN} /analyze — разбор учёбы: где риск, что делать в первую очередь
 /new — начать новый разговор с репетитором
 {BTN_SET} /settings — утренний план (вкл/выкл, время), уведомления об оценках, Canvas
@@ -1367,6 +1467,12 @@ async def try_connect(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tok: str) 
         await update.message.delete()  # не оставляем токен в истории чата
     except Exception:
         pass
+    now = time.monotonic()
+    tries = [t for t in ctx.user_data.get("connect_tries", []) if t > now - 3600]
+    if len(tries) >= CONNECT_TRIES_PER_HOUR and update.effective_user.id not in ADMINS:
+        await ctx.bot.send_message(chat, "Слишком много попыток подключения. Попробуйте через час.")
+        return
+    ctx.user_data["connect_tries"] = tries + [now]
     try:
         me = await canvas.me(tok)
     except canvas.TokenInvalid:
@@ -1928,9 +2034,25 @@ async def ai_allowed(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
 
 
 async def ask_tutor(update: Update, ctx: ContextTypes.DEFAULT_TYPE, content: list[dict]):
+    uid = update.effective_user.id
+    if uid in _ai_busy:
+        await ctx.bot.send_message(update.effective_chat.id, "⏳ Ещё отвечаю на прошлый вопрос, подождите немного.")
+        return
+    _ai_busy.add(uid)
+    try:
+        async with ai_sem():
+            await _ask_tutor(update, ctx, content)
+    finally:
+        _ai_busy.discard(uid)
+
+
+async def _ask_tutor(update: Update, ctx: ContextTypes.DEFAULT_TYPE, content: list[dict]):
     chat = update.effective_chat.id
     if not await ai_allowed(update, ctx):
         return
+    for b in content:
+        if b.get("type") == "text" and len(b["text"]) > MAX_TEXT_FOR_AI and not b["text"].startswith("Файл "):
+            b["text"] = b["text"][:MAX_TEXT_FOR_AI] + "\n[сообщение обрезано]"
     history: list = ctx.user_data.setdefault("history", [])
     history.append({"role": "user", "content": content})
     await typing(ctx, chat)
@@ -2089,8 +2211,8 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                              "data": base64.b64encode(data).decode()}}
     elif m.document:
         doc = m.document
-        if (doc.file_size or 0) > 20 * 1024 * 1024:
-            await m.reply_text("Файл больше 20 МБ — Telegram не даёт боту его скачать.")
+        if (doc.file_size or 0) > MAX_FILE_FOR_AI:
+            await m.reply_text("Файл больше 10 МБ — для разбора пришлите поменьше (например, нужные страницы).")
             return
         name = (doc.file_name or "").lower()
         f = await doc.get_file()
@@ -2107,7 +2229,7 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except UnicodeDecodeError:
                 await m.reply_text("Понимаю PDF, фото и текстовые файлы (код, .txt, .md). Word пока сохраните в PDF.")
                 return
-            block = {"type": "text", "text": f"Файл {doc.file_name}:\n{txt[:100000]}"}
+            block = {"type": "text", "text": f"Файл {doc.file_name}:\n{txt[:60000]}"}
     else:
         return
     await ask_tutor(update, ctx, [block, {"type": "text", "text": caption}])
@@ -2135,6 +2257,7 @@ async def post_init(app: Application) -> None:
         BotCommand("settings", "Утренний план и уведомления"),
         BotCommand("connect", "Подключить Canvas"),
         BotCommand("disconnect", "Отключить Canvas и удалить данные"),
+        BotCommand("privacy", "Какие данные хранит бот"),
         BotCommand("help", "Помощь"),
     ])
     try:  # текст, который видят до нажатия Start, и в профиле бота
@@ -2193,6 +2316,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_group, pattern=r"^grp:(\d|ask)$"))
     app.add_handler(CommandHandler("morning", cmd_morning))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("privacy", cmd_privacy))
     app.add_handler(CommandHandler(["block", "unblock"], cmd_block))
     app.add_handler(CallbackQueryHandler(on_settings, pattern=r"^set:"))
     app.add_handler(CallbackQueryHandler(on_hw, pattern=r"^hw:\d+:\d+$"))

@@ -71,6 +71,7 @@ tutor.py    Claude calls: tutor (system prompt with the AI use policy + assignme
 How it works:
 - **Multi-user and private.** A student sends a personal Canvas access token. The bot validates it against `/users/self`, stores it encrypted and deletes the student's message from the chat right away. `/disconnect` wipes the token and all stored grade data.
 - **Grade alerts without spam.** On the first poll the bot silently records existing grades. After that it compares `score|grade|graded_at` per submission and only notifies about real changes. A revoked token is detected (HTTP 401), notifications pause, and the student is asked to reconnect.
+- **Abuse protection.** Per-user rate limits with automatic temporary mute, limited `/connect` attempts, one AI request per user at a time and a global AI concurrency cap, size caps on AI input, and a registration cap. Tokens are only sent to the Canvas host over HTTPS. The container runs unprivileged and read-only with resource limits. `/privacy` explains what is stored.
 - **Cost control.** Everything except the tutor and the analysis runs without an LLM. AI requests have a daily limit per student (`DAILY_AI_LIMIT`). Tutor history is trimmed, and older images in the conversation are replaced with placeholders.
 
 ## Running it

@@ -171,3 +171,8 @@ def last_ideas(n: int = 20) -> list[dict]:
         rows = _conn.execute("SELECT i.*, u.tg_name, u.canvas_name FROM ideas i LEFT JOIN users u ON u.tg_id=i.tg_id "
                              "ORDER BY i.id DESC LIMIT ?", (n,)).fetchall()
     return [dict(r) for r in rows]
+
+
+def count_users() -> int:
+    with _lock:
+        return _conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]

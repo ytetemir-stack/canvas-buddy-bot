@@ -51,6 +51,8 @@ async def get(tok: str, path: str, params=None, max_pages: int = 20):
     out = []
     first = True
     for _ in range(max_pages):
+        if not is_canvas_url(str(url)):
+            raise CanvasError("Отказ: попытка отправить токен не на сервер Canvas.")
         resp = await client().get(url, params=params if first else None, headers={"Authorization": f"Bearer {tok}"})
         first = False
         if resp.status_code == 401:
@@ -178,9 +180,16 @@ async def file_info(tok: str, file_id: int) -> dict:
     return await get(tok, f"/api/v1/files/{file_id}")
 
 
+def is_canvas_url(url: str) -> bool:
+    """Токен отправляем только на сам Canvas вуза, никогда на сторонние адреса."""
+    u = httpx.URL(url)
+    return not u.host or (u.scheme == "https" and u.host == httpx.URL(CANVAS_URL).host)
+
+
 async def download(tok: str, url: str, limit: int) -> bytes | None:
     """Скачать файл по ссылке Canvas. None, если больше limit байт."""
-    async with client().stream("GET", url, headers={"Authorization": f"Bearer {tok}"}) as r:
+    headers = {"Authorization": f"Bearer {tok}"} if is_canvas_url(url) else {}
+    async with client().stream("GET", url, headers=headers) as r:
         r.raise_for_status()
         buf = bytearray()
         async for chunk in r.aiter_bytes():
@@ -212,7 +221,10 @@ async def submit_file(tok: str, course_id: int, assignment_id: int, name: str, d
     async with httpx.AsyncClient(timeout=120, follow_redirects=False) as raw:
         up = await raw.post(upload_url, data=params, files={"file": (name, data, content_type)})
     if up.status_code in (301, 302, 303):
-        info = await get(tok, up.headers["location"])
+        loc = up.headers["location"]
+        if not is_canvas_url(loc):
+            raise CanvasError("Canvas вернул неожиданный адрес подтверждения загрузки.")
+        info = await get(tok, loc)
     elif up.status_code < 300:
         info = up.json()
     else:
