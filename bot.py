@@ -37,7 +37,7 @@ BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 ADMINS = {int(x) for x in re.findall(r"\d+", os.environ.get("ADMIN_IDS", "") or os.environ.get("ALLOWED_USERS", ""))}
 # Если задан — только эти Telegram ID могут пользоваться ботом (закрытый режим). Пусто — открыт всем.
 WHITELIST = {int(x) for x in re.findall(r"\d+", os.environ.get("ONLY_USERS", ""))}
-DAILY_AI_LIMIT = int(os.environ.get("DAILY_AI_LIMIT", "10") or 0)
+DAILY_AI_LIMIT = int(os.environ.get("DAILY_AI_LIMIT", "20") or 0)
 TZ = timezone(timedelta(hours=float(os.environ.get("TZ_OFFSET", "5"))))
 GRADES_EVERY = max(10, int(os.environ.get("GRADES_CHECK_MINUTES", "30") or 30))
 CANVAS_PROFILE_URL = canvas.CANVAS_URL + "/profile/settings"
