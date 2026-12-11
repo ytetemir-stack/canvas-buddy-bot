@@ -62,5 +62,5 @@ To use another university's Canvas, set `CANVAS_URL` in `.env`. All settings are
 
 ## Commands
 
-`/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/hw` · `/analyze` · `/new` · `/settings` · `/morning HH:MM|off` · `/connect` · `/disconnect`
+`/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/hw` · `/analyze` · `/new` · `/settings` (⚙️ menu: morning plan on/off and time, grade alerts, Canvas connection) · `/morning HH:MM|off` · `/connect` · `/disconnect`
 Admin: `/stats` · `/block ID` · `/unblock ID`

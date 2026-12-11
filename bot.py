@@ -41,12 +41,12 @@ CANVAS_PROFILE_URL = canvas.CANVAS_URL + "/profile/settings"
 MAX_HISTORY = 24  # сообщений диалога с репетитором в памяти
 
 BTN_TODAY, BTN_DL, BTN_GRADES, BTN_HW, BTN_AN = "📅 Сегодня", "⏰ Дедлайны", "📊 Оценки", "📚 Домашка", "🧠 Анализ учёбы"
-BTN_GPA, BTN_ATT = "🎓 GPA", "🙋 Посещаемость"
+BTN_GPA, BTN_ATT, BTN_SET = "🎓 GPA", "🙋 Посещаемость", "⚙️ Настройки"
 MENU = ReplyKeyboardMarkup(
     [[KeyboardButton(BTN_TODAY), KeyboardButton(BTN_DL)],
      [KeyboardButton(BTN_GRADES), KeyboardButton(BTN_HW)],
      [KeyboardButton(BTN_GPA), KeyboardButton(BTN_ATT)],
-     [KeyboardButton(BTN_AN)]],
+     [KeyboardButton(BTN_AN), KeyboardButton(BTN_SET)]],
     resize_keyboard=True,
 )
 
@@ -104,7 +104,11 @@ def chunks(text: str, limit: int = 3900) -> list[str]:
 
 async def send(bot, chat_id: int, text: str, **kw) -> None:
     """HTML-сообщение; если Telegram не разобрал разметку — тем же текстом без тегов."""
-    for part in chunks(text):
+    parts = chunks(text)
+    markup = kw.pop("reply_markup", None)
+    for i, part in enumerate(parts):
+        if i == len(parts) - 1 and markup is not None:
+            kw["reply_markup"] = markup
         try:
             await bot.send_message(chat_id, part, parse_mode=ParseMode.HTML,
                                    disable_web_page_preview=True, **kw)
@@ -507,7 +511,9 @@ async def grades_loop(app: Application) -> None:
 async def send_morning(app: Application, user: dict) -> None:
     tok = db.token(user)
     if tok:
-        await send(app.bot, user["tg_id"], "☀️ Доброе утро! План на сегодня:\n\n" + await today_text(tok))
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔕 Не присылать план", callback_data="set:moff"),
+                                    InlineKeyboardButton("⚙️ Настройки", callback_data="set:open")]])
+        await send(app.bot, user["tg_id"], "☀️ Доброе утро! План на сегодня:\n\n" + await today_text(tok), reply_markup=kb)
 
 
 async def morning_loop(app: Application) -> None:
@@ -533,7 +539,7 @@ HELP = f"""<b>Canvas Buddy</b> — помощник по учёбе в Canvas
 {BTN_HW} /hw — выбрать задание и разобрать его с репетитором
 {BTN_AN} /analyze — разбор учёбы: где риск, что делать в первую очередь
 /new — начать новый разговор с репетитором
-/settings — утренний план и уведомления о новых оценках
+{BTN_SET} /settings — утренний план (вкл/выкл, время), уведомления об оценках, Canvas
 /connect, /disconnect — подключить или отключить свой Canvas
 
 Просто напишите вопрос (или пришлите фото/PDF своего решения) — ответит репетитор. Если выбрано задание через /hw, он учитывает его условие.
@@ -589,16 +595,32 @@ async def cmd_disconnect(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"Сам токен можно удалить и в Canvas: {CANVAS_PROFILE_URL}\nПодключиться снова: /connect")
 
 
+MORNING_TIMES = ["07:00", "07:30", "08:00", "08:30", "09:00"]
+
+
 def settings_view(user: dict) -> tuple[str, InlineKeyboardMarkup]:
     m = user.get("morning") or ""
-    text = (f"<b>Настройки</b>\n\n☀️ Утренний план: <b>{esc(m) if m else 'выключен'}</b>\n"
-            f"🔔 Уведомления о новых оценках: <b>{'включены' if user.get('notify_grades') else 'выключены'}</b>\n\n"
-            "Время плана можно поставить своё: <code>/morning 07:30</code>")
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("☀️ Выключить план" if m else "☀️ Включить план (08:00)", callback_data="set:morning")],
-        [InlineKeyboardButton("🔕 Выключить оценки" if user.get("notify_grades") else "🔔 Включить оценки", callback_data="set:notify")],
-    ])
-    return text, kb
+    notify = bool(user.get("notify_grades"))
+    connected = bool(user.get("canvas_token") and user.get("token_ok"))
+    today = datetime.now(TZ).date().isoformat()
+    used = db.ai_used_today(user, today)
+    limit = "без лимита" if user["tg_id"] in ADMINS or not DAILY_AI_LIMIT else f"{used} из {DAILY_AI_LIMIT} сегодня"
+    text = ("<b>⚙️ Настройки</b>\n\n"
+            f"☀️ Утренний план: <b>{'каждый день в ' + esc(m) if m else 'выключен'}</b>\n"
+            f"🔔 Уведомления о новых оценках: <b>{'включены' if notify else 'выключены'}</b>\n"
+            f"🎓 Canvas: <b>{'подключён — ' + esc(user.get('canvas_name') or '') if connected else 'не подключён'}</b>\n"
+            f"🧠 Вопросы к ИИ: <b>{limit}</b>\n\n"
+            "Время плана — кнопками ниже или своё: <code>/morning 06:45</code>")
+    times = [InlineKeyboardButton(("✅ " if t == m else "") + t, callback_data=f"set:t{t}") for t in MORNING_TIMES]
+    rows = [
+        [InlineKeyboardButton("🔕 Выключить утренний план" if m else "☀️ Включить утренний план", callback_data="set:morning")],
+        times[:3], times[3:],
+        [InlineKeyboardButton("🔕 Выключить уведомления об оценках" if notify else "🔔 Включить уведомления об оценках",
+                              callback_data="set:notify")],
+        [InlineKeyboardButton("🔌 Отключить Canvas" if connected else "🔗 Подключить Canvas",
+                              callback_data="set:disc" if connected else "set:conn")],
+    ]
+    return text, InlineKeyboardMarkup(rows)
 
 
 @guard(need_canvas=False)
@@ -610,13 +632,46 @@ async def cmd_settings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard(need_canvas=False)
 async def on_settings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
     uid = update.effective_user.id
     user = ctx.user_data["_user"]
-    if q.data == "set:morning":
+    action = q.data.split(":", 1)[1]
+    if action == "morning":
         db.set_field(uid, "morning", "" if user.get("morning") else "08:00")
-    else:
+        await q.answer()
+    elif action == "moff":  # кнопка под утренним планом
+        db.set_field(uid, "morning", "")
+        await q.answer("Утренний план выключен")
+        await q.edit_message_reply_markup(InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Настройки", callback_data="set:open")]]))
+        await ctx.bot.send_message(uid, "🔕 Утренний план больше не придёт. Включить снова: ⚙️ Настройки или /morning 08:00")
+        return
+    elif action.startswith("t") and action[1:] in MORNING_TIMES:
+        db.set_field(uid, "morning", action[1:])
+        await q.answer(f"План будет в {action[1:]}")
+    elif action == "notify":
         db.set_field(uid, "notify_grades", 0 if user.get("notify_grades") else 1)
+        await q.answer()
+    elif action == "conn":
+        await q.answer()
+        ctx.user_data["await_token"] = True
+        await send(ctx.bot, uid, CONNECT_HELP)
+        return
+    elif action == "disc":
+        await q.answer()
+        await q.message.reply_text("Точно отключить Canvas? Токен и данные об оценках будут удалены.",
+                                   reply_markup=InlineKeyboardMarkup([[
+                                       InlineKeyboardButton("Да, отключить", callback_data="set:discyes"),
+                                       InlineKeyboardButton("Отмена", callback_data="set:open")]]))
+        return
+    elif action == "discyes":
+        await q.answer("Canvas отключён")
+        db.forget(uid)
+        for k in ("history", "hw", "_tok"):
+            ctx.user_data.pop(k, None)
+    elif action == "open":
+        await q.answer()
+        text, kb = settings_view(db.get(uid))
+        await send(ctx.bot, uid, text, reply_markup=kb)
+        return
     text, kb = settings_view(db.get(uid))
     try:
         await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -933,7 +988,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await send(ctx.bot, update.effective_chat.id, "Сначала подключите свой Canvas.\n\n" + CONNECT_HELP)
         return
     routes = {BTN_TODAY: cmd_today, BTN_DL: cmd_deadlines, BTN_GRADES: cmd_grades, BTN_HW: cmd_hw, BTN_AN: cmd_analyze,
-              BTN_GPA: cmd_gpa, BTN_ATT: cmd_attendance}
+              BTN_GPA: cmd_gpa, BTN_ATT: cmd_attendance, BTN_SET: cmd_settings}
     if t in routes:
         ctx.args = []
         await routes[t](update, ctx)
@@ -1024,7 +1079,7 @@ def main() -> None:
     app.add_handler(CommandHandler("morning", cmd_morning))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler(["block", "unblock"], cmd_block))
-    app.add_handler(CallbackQueryHandler(on_settings, pattern=r"^set:(morning|notify)$"))
+    app.add_handler(CallbackQueryHandler(on_settings, pattern=r"^set:"))
     app.add_handler(CallbackQueryHandler(on_hw, pattern=r"^hw:\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(on_action, pattern=r"^act:\w+$"))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, on_file))
