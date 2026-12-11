@@ -8,6 +8,10 @@
 
 Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each student connects their own Canvas account. The bot then shows today's work and upcoming deadlines, tracks grades and messages the student when a new grade or teacher comment appears, estimates GPA, and reports attendance. It also has an AI assistant built on Claude: students can simply message the bot and it solves problems, writes and reviews code, drafts work and explains each step.
 
+## What's new
+
+**v1.1.0 (11 Dec 2026):** settings menu, exam timetable by group, GPA with real course credits, older overdue homework behind a button, direct AI help by default. See [CHANGELOG.md](CHANGELOG.md).
+
 ## Features
 
 | Feature | What it does | Uses AI |
@@ -20,7 +24,8 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 | 🎓 GPA | Estimate from current course percentages on the Kazakhstan credit-system scale (A = 4.0 … F = 0). It uses the course's own letter grade when Canvas has one, and course credits can be set per student with `/credits` | no |
 | 📝 Exams | Students pick their group (1–7) once; the bot shows that group's exam timetable (date, time, room, examiner) and flags exams today/tomorrow in the morning plan | no |
 | 🙋 Attendance | Attendance % per course, taken from Roll Call Attendance assignments | no |
-| 📚 Homework tutor | Pick an assignment; the bot pulls its description, rubric and due date from Canvas. It can break down the task, plan the work, explain the theory, or review your solution (text, photo or PDF) | yes |
+| 📚 Homework help | Pick an assignment; the bot pulls its description, rubric and due date from Canvas. It solves the task with you, writes and reviews code, makes a draft, explains the theory, or checks your solution (text, photo or PDF). Work overdue by more than a week is hidden behind a separate button | yes |
+| 💬 Just write | Students can message the bot like a normal chat with any study question | yes |
 | 🧠 Study analysis | Where you're at risk and what to do first this week, based on grades and deadlines | yes |
 
 ### AI use policy
@@ -64,5 +69,5 @@ To use another university's Canvas, set `CANVAS_URL` in `.env`. All settings are
 
 ## Commands
 
-`/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/hw` · `/analyze` · `/new` · `/settings` (⚙️ menu: morning plan on/off and time, grade alerts, Canvas connection) · `/morning HH:MM|off` · `/connect` · `/disconnect`
+`/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/exams` · `/hw` · `/analyze` · `/new` · `/settings` (⚙️ menu: morning plan on/off and time, grade alerts, Canvas connection) · `/morning HH:MM|off` · `/connect` · `/disconnect`
 Admin: `/stats` · `/block ID` · `/unblock ID`
