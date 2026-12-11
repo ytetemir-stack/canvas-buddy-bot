@@ -7,24 +7,20 @@
 import asyncio
 import base64
 import html
-import json
 import logging
 import os
 import re
 import time
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import UTC, datetime, timedelta, timezone
 
-from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup,
-                      KeyboardButton, ReplyKeyboardMarkup, Update)
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Forbidden
-from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
-                          ContextTypes, MessageHandler, filters)
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
+import academic
 import canvas
 import db
-import academic
 import exams
 import teachers
 import tutor
@@ -478,7 +474,7 @@ def gpa_rows(cs: list[dict], credits: dict) -> tuple[list[dict], float | None, b
             row["letter"], row["points"] = to_letter(pct)
             # если в курсе настроена буквенная шкала вуза — верим букве из Canvas
             canvas_letter = str(e.get("computed_current_grade") or "").strip().upper()
-            by_letter = {l.upper(): (l, p) for _, l, p in SCALE}
+            by_letter = {let.upper(): (let, p) for _, let, p in SCALE}
             if canvas_letter not in by_letter:
                 canvas_letter = canvas_letter.rstrip("+-")  # A- / B+ при шкале без плюсов и минусов
             if canvas_letter in by_letter:
@@ -778,7 +774,7 @@ async def check_announcements(app: Application, user: dict) -> int:
         msg = (c.get("last_message") or "").strip()
         if len(msg) > 700:
             msg = msg[:700] + "…"
-        text = (f"✉️ <b>Сообщение в Canvas</b>" + (f" от {esc(who)}" if who else "")
+        text = ("✉️ <b>Сообщение в Canvas</b>" + (f" от {esc(who)}" if who else "")
                 + (f" · {esc(c.get('context_name'))}" if c.get("context_name") else "")
                 + f"\n<b>{esc(c.get('subject') or 'без темы')}</b>\n\n{esc(msg)}"
                 + f'\n\n<a href="{canvas.CANVAS_URL}/conversations">Ответить в Canvas</a>')
@@ -995,7 +991,7 @@ def search_files(files: list[dict], query: str, limit: int = 8) -> list[dict]:
 async def load_course_files(ctx, tok: str, cid: int) -> list[dict]:
     cache = ctx.user_data.setdefault("files_cache", {})
     hit = cache.get(cid)
-    if hit and hit[0] > datetime.now(timezone.utc) - timedelta(minutes=10):
+    if hit and hit[0] > datetime.now(UTC) - timedelta(minutes=10):
         return hit[1]
     try:
         files = await canvas.course_files(tok, cid)
@@ -1008,7 +1004,7 @@ async def load_course_files(ctx, tok: str, cid: int) -> list[dict]:
             files = await canvas.module_files(tok, cid)
         except canvas.CanvasError:
             files = []
-    cache[cid] = (datetime.now(timezone.utc), files)
+    cache[cid] = (datetime.now(UTC), files)
     return files
 
 
@@ -1116,7 +1112,7 @@ async def check_submittable(tok: str, cid: int, aid: int) -> tuple[dict, str | N
     """(задание, причина, почему нельзя сдать через бота | None)."""
     a = await canvas.assignment(tok, cid, aid)
     types = a.get("submission_types") or []
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if "online_upload" not in types:
         how = ", ".join(types) or "не указан"
         return a, f"Это задание не принимает файлы (способ сдачи: {how}). Сдайте его в Canvas."
@@ -1508,7 +1504,7 @@ def ai_mode_left(user: dict) -> int:
     until = user.get("ai_mode_until") if user else None
     if not until:
         return 0
-    left = (datetime.fromisoformat(until) - datetime.now(timezone.utc)).total_seconds()
+    left = (datetime.fromisoformat(until) - datetime.now(UTC)).total_seconds()
     return max(0, int(left // 60) + (1 if left % 60 else 0)) if left > 0 else 0
 
 
@@ -1539,7 +1535,7 @@ async def on_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     action = q.data.split(":")[1]
     if action == "on":
-        until = datetime.now(timezone.utc) + timedelta(hours=AI_MODE_HOURS)
+        until = datetime.now(UTC) + timedelta(hours=AI_MODE_HOURS)
         db.set_field(uid, "ai_mode_until", until.isoformat())
         log.info("AI-режим включён пользователем %s до %s", uid, until.isoformat())
         text = (f"🟢 Режим включён до {until.astimezone(TZ):%H:%M}. Пишите задание — помогу напрямую.\n"
@@ -1984,7 +1980,7 @@ async def on_hw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx_lines += [f"- {r.get('description')}: {r.get('points')} б. {r.get('long_description') or ''}".strip() for r in rubric]
     is_test = bool(a.get("is_quiz_assignment") or a.get("quiz_id") or "online_quiz" in (a.get("submission_types") or [])
                    or re.search(r"exam|midterm|quiz|экзам|тест|контрольн|рубежн|емтихан|аралық бақылау", a.get("name") or "", re.I))
-    closed = bool(due and due < datetime.now(timezone.utc) and (a.get("lock_at") is None or canvas.parse_dt(a["lock_at"]) < datetime.now(timezone.utc)))
+    closed = bool(due and due < datetime.now(UTC) and (a.get("lock_at") is None or canvas.parse_dt(a["lock_at"]) < datetime.now(UTC)))
     if is_test and not closed:
         ctx_lines.append("ВНИМАНИЕ: это тест/экзам/контрольная, и он ещё открыт. Ответы на его вопросы не давай и конкретные вопросы не решай — "
                          "только общее объяснение тем и как готовиться.")

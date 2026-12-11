@@ -2,6 +2,8 @@
 
 [English](README.md) · **Русский**
 
+[![CI](https://github.com/ytetemir-stack/canvas-buddy-bot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ytetemir-stack/canvas-buddy-bot/actions/workflows/ci.yml)
+
 **Попробовать:** [@canvas_buddy_kz_bot](https://t.me/canvas_buddy_kz_bot) (для студентов Innotech)
 
 Canvas Buddy — Telegram-бот для студентов, которые учатся в Canvas LMS. Каждый студент подключает свой Canvas, и бот показывает дела на сегодня и ближайшие дедлайны. Он следит за оценками, присылает уведомление о новой оценке вместе с комментарием преподавателя, считает прогноз GPA и показывает посещаемость. Ещё в боте есть ИИ-помощник на Claude: ему можно просто написать, и он решит задачу, напишет и проверит код, сделает черновик и объяснит шаги.

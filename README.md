@@ -2,6 +2,7 @@
 
 **English** · [Русский](README.ru.md)
 
+[![CI](https://github.com/ytetemir-stack/canvas-buddy-bot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ytetemir-stack/canvas-buddy-bot/actions/workflows/ci.yml)
 [![Telegram](https://img.shields.io/badge/Telegram-@canvas__buddy__kz__bot-26A5E4?logo=telegram&logoColor=white)](https://t.me/canvas_buddy_kz_bot)
 
 **Try it:** [@canvas_buddy_kz_bot](https://t.me/canvas_buddy_kz_bot) (for students on Innotech's Canvas)
