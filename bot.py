@@ -555,6 +555,7 @@ async def gpa_text(tok: str, credits: dict) -> str:
 # ---------------------------------------------------------------- посещаемость
 # В Canvas посещаемость видна, только если преподаватель ведёт её через Roll Call Attendance
 # (или отдельным заданием «Посещаемость»): тогда это обычное оценённое задание с процентом.
+ATT_MIN = float(os.environ.get("ATTENDANCE_MIN", "70"))  # минимум посещаемости, %
 ATT_RE = re.compile(os.environ.get("ATTENDANCE_PATTERN", "").strip() or r"roll\s*call|attendance|посещ|қатысу|явк", re.I)
 
 
@@ -576,7 +577,7 @@ async def attendance_text(tok: str) -> str:
             else:
                 val = f"<b>{esc(s.get('grade') or score)}</b>"
             pct = score / possible * 100 if score is not None and possible else None
-            warn = " ⚠️" if pct is not None and pct < 80 else ""
+            warn = " ⚠️" if pct is not None and pct < ATT_MIN else ""
             lines.append(f"• {esc(c.get('name'))}: {val}{warn}")
             found += 1
     missing = [c.get("name") for c, r in zip(cs, results) if not r or isinstance(r, Exception)]
@@ -586,7 +587,7 @@ async def attendance_text(tok: str) -> str:
                 "(или ведёт заданием «Посещаемость»). Если вуз ведёт её в другой системе (Platonus, Univer и т.п.), бот её не видит.")
     if missing:
         lines.append("\n<i>Нет данных в Canvas: " + esc(", ".join(missing)) + "</i>")
-    lines.append("<i>⚠️ — меньше 80%: в вузах РК при низкой посещаемости могут не допустить к экзамену, уточните порог у эдвайзера.</i>")
+    lines.append(f"<i>⚠️ — меньше {ATT_MIN:g}%: при посещаемости ниже {ATT_MIN:g}% могут не допустить к экзамену.</i>")
     return "\n".join(lines)
 
 
