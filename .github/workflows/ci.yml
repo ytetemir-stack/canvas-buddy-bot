@@ -1,6 +1,6 @@
 name: CI
 
-# Проверки на каждый пуш и pull request: линтер ruff и сборка Docker-образа (образ никуда не публикуется).
+# Проверки на каждый пуш и pull request: линтер ruff, тесты pytest и сборка Docker-образа (образ никуда не публикуется).
 on:
   push:
     branches: [main]
@@ -31,6 +31,20 @@ jobs:
       - name: Check that the code compiles
         run: python -m py_compile *.py
 
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest
+        run: pip install pytest
+      - name: Run tests
+        run: python -m pytest -q
+
   docker:
     name: Docker build
     runs-on: ubuntu-latest
@@ -51,4 +65,4 @@ jobs:
         run: >-
           docker run --rm --read-only --tmpfs /tmp --entrypoint python
           -e TELEGRAM_BOT_TOKEN=0:ci -e ANTHROPIC_API_KEY=ci -e SECRET_KEY=ci -e DATA_DIR=/tmp
-          ci-image:${{ github.sha }} -c "import academic, canvas, db, exams, teachers, tutor, bot; print('imports ok')"
+          ci-image:${{ github.sha }} -c "import academic, canvas, db, exams, gpa, teachers, tutor, bot; print('imports ok')"
