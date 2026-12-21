@@ -119,3 +119,7 @@ Every push to `main` that touches the code runs [`.github/workflows/deploy.yml`]
 
 `/today` · `/deadlines [days]` · `/grades` · `/gpa` · `/credits CODE N` · `/attendance` · `/exams` · `/calendar` · `/need` · `/files` · `/teachers` · `/idea` · `/hw` · `/analyze` · `/new` · `/settings` (⚙️ menu: morning plan on/off and time, grade alerts, Canvas connection) · `/morning HH:MM|off` · `/connect` · `/disconnect`
 Admin: `/stats` · `/ideas` · `/reply ID text` · `/block ID` · `/unblock ID`
+
+## License
+
+[MIT](LICENSE)
