@@ -20,7 +20,7 @@ Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each 
 
 ![Screens: day plan, new grades, score needed, AI help, file submission](docs/media/screens-en.jpg)
 
-<sub>Rendered mockups, not phone recordings. The messages were produced by the bot's own code on made-up data (the bot speaks Russian); the AI answer is a hand-written sample. More screens: [menu](docs/media/menu.jpg), [GPA](docs/media/gpa.jpg).</sub>
+<sub>Rendered mockups, not phone recordings. The messages were produced by the bot's own code on made-up data and translated into English for this demo; the bot itself speaks Russian. The AI answer is a hand-written sample. More screens: [menu](docs/media/menu-en.jpg), [GPA](docs/media/gpa-en.jpg).</sub>
 
 ## What's new
 
