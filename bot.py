@@ -61,6 +61,8 @@ GRADES_EVERY = max(10, int(os.environ.get("GRADES_CHECK_MINUTES", "30") or 30))
 CANVAS_PROFILE_URL = canvas.CANVAS_URL + "/profile/settings"
 AI_MODE_HOURS = float(os.environ.get("AI_MODE_HOURS", "2") or 2)  # на сколько включается режим «ИИ разрешён»
 OVERDUE_DAYS = int(os.environ.get("OVERDUE_DAYS", "7") or 7)  # просроченное больше чем на столько дней — не показываем
+MAX_ALBUM_FOR_AI = 20 * 1024 * 1024  # все файлы альбома вместе: запрос к Claude ограничен 32 МБ, base64 добавляет треть
+ALBUM_WAIT = 1.0  # секунд тишины, после которых альбом считаем полученным целиком
 MAX_HISTORY = 24  # сообщений диалога с репетитором в памяти
 
 BTN_TODAY, BTN_DL, BTN_GRADES, BTN_HW, BTN_AN = "📅 Сегодня", "⏰ Дедлайны", "📊 Оценки", "📚 Домашка", "🧠 Анализ учёбы"
@@ -216,7 +218,9 @@ def guard(fn=None, *, need_canvas: bool = True):
         msg = update.effective_message
         if not u or not update.effective_chat or update.effective_chat.type != "private":
             return
-        rc = "ok" if nested else rate_check(u.id)
+        # остальные фото альбома, который уже собираем, — то же сообщение
+        same_album = bool(msg and msg.media_group_id and msg.media_group_id in ctx.user_data.get("albums", {}))
+        rc = "ok" if nested or same_album else rate_check(u.id)
         if rc != "ok":
             if update.callback_query:
                 try:
@@ -2260,45 +2264,73 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await ask_tutor(update, ctx, [{"type": "text", "text": t}])
 
 
-@guard
-async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def whole_album(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> list:
+    """Сообщения альбома по порядку. Telegram присылает их по одному: первое ждёт остальные, для остальных — пустой список."""
     m = update.message
-    if ctx.user_data.get("await_submit"):
-        await take_submission_file(update, ctx)
-        return
-    caption = (m.caption or "").strip() or "Вот моё решение / материал. Проверь и прокомментируй."
+    if not m.media_group_id:
+        return [m]
+    albums = ctx.user_data.setdefault("albums", {})
+    if m.media_group_id in albums:
+        albums[m.media_group_id].append(m)
+        return []
+    album = albums[m.media_group_id] = [m]
+    try:
+        size = 0
+        while size != len(album):
+            size = len(album)
+            await asyncio.sleep(ALBUM_WAIT)
+    finally:
+        albums.pop(m.media_group_id, None)
+    return sorted(album, key=lambda x: x.message_id)
+
+
+async def file_for_ai(m) -> dict | None:
+    """Фото или файл из сообщения в формате Claude. None — не подошёл, студенту уже ответили почему."""
     if m.photo:
         f = await m.photo[-1].get_file()
         data = bytes(await f.download_as_bytearray())
-        block = {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
-                                             "data": base64.b64encode(data).decode()}}
-    elif m.document:
-        doc = m.document
-        if (doc.file_size or 0) > MAX_FILE_FOR_AI:
-            await m.reply_text("Файл больше 10 МБ — для разбора пришлите поменьше (например, нужные страницы).")
-            return
-        name = (doc.file_name or "").lower()
-        if (doc.mime_type or "").startswith("image/") and doc.mime_type not in AI_IMAGES:
-            await m.reply_text("Такой формат картинки не открою. Пришлите её как фото или в JPEG/PNG.")
-            return
-        f = await doc.get_file()
-        data = bytes(await f.download_as_bytearray())
-        if name.endswith(".pdf") or doc.mime_type == "application/pdf":
-            block = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
-                                                    "data": base64.b64encode(data).decode()}}
-        elif (doc.mime_type or "").startswith("image/"):
-            block = {"type": "image", "source": {"type": "base64", "media_type": doc.mime_type,
-                                                 "data": base64.b64encode(data).decode()}}
-        else:
-            try:
-                txt = data.decode("utf-8")
-            except UnicodeDecodeError:
-                await m.reply_text("Понимаю PDF, фото и текстовые файлы (код, .txt, .md). Word пока сохраните в PDF.")
-                return
-            block = {"type": "text", "text": f"Файл {doc.file_name}:\n{txt[:60000]}"}
-    else:
+        return {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                            "data": base64.b64encode(data).decode()}}
+    doc = m.document
+    if (doc.file_size or 0) > MAX_FILE_FOR_AI:
+        await m.reply_text("Файл больше 10 МБ — для разбора пришлите поменьше (например, нужные страницы).")
+        return None
+    name = (doc.file_name or "").lower()
+    if (doc.mime_type or "").startswith("image/") and doc.mime_type not in AI_IMAGES:
+        await m.reply_text("Такой формат картинки не открою. Пришлите её как фото или в JPEG/PNG.")
+        return None
+    f = await doc.get_file()
+    data = bytes(await f.download_as_bytearray())
+    if name.endswith(".pdf") or doc.mime_type == "application/pdf":
+        return {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                               "data": base64.b64encode(data).decode()}}
+    if (doc.mime_type or "").startswith("image/"):
+        return {"type": "image", "source": {"type": "base64", "media_type": doc.mime_type,
+                                            "data": base64.b64encode(data).decode()}}
+    try:
+        txt = data.decode("utf-8")
+    except UnicodeDecodeError:
+        await m.reply_text("Понимаю PDF, фото и текстовые файлы (код, .txt, .md). Word пока сохраните в PDF.")
+        return None
+    return {"type": "text", "text": f"Файл {doc.file_name}:\n{txt[:60000]}"}
+
+
+@guard
+async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if ctx.user_data.get("await_submit"):
+        await take_submission_file(update, ctx)
         return
-    await ask_tutor(update, ctx, [block, {"type": "text", "text": caption}])
+    album = await whole_album(update, ctx)  # весь альбом — один вопрос к ИИ и одна единица дневного лимита
+    if not album:
+        return
+    if sum((m.photo[-1] if m.photo else m.document).file_size or 0 for m in album) > MAX_ALBUM_FOR_AI and len(album) > 1:
+        await update.message.reply_text("Вместе эти файлы больше 20 МБ. Пришлите их частями.")
+        return
+    blocks = [b for b in [await file_for_ai(m) for m in album] if b]
+    if not blocks:
+        return
+    caption = "\n".join(m.caption.strip() for m in album if m.caption) or "Вот моё решение / материал. Проверь и прокомментируй."
+    await ask_tutor(update, ctx, [*blocks, {"type": "text", "text": caption}])
 
 
 # ================================================================ запуск

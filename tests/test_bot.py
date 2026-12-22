@@ -1,6 +1,7 @@
 """Сквозные тесты: сообщение или нажатие студента → ответ бота (подмены в conftest.py)."""
 
 import asyncio
+import base64
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -49,6 +50,57 @@ def test_heic_gets_a_clear_answer(chat, claude):
     chat.send_file("photo.heic", "image/heic")
     assert "JPEG" in chat.last["text"]
     assert not claude.requests
+
+
+def send_album(chat, *files: dict) -> None:
+    """Альбом: Telegram присылает его отдельными сообщениями."""
+    async def deliver():
+        await asyncio.gather(*(chat.app.process_update(chat.message(media_group_id="7", **f)) for f in files))
+    chat.run(deliver())
+
+
+def photo(name: str, **extra) -> dict:
+    return {"photo": [{"file_id": name, "file_unique_id": name, "width": 9, "height": 9, "file_size": 5}], **extra}
+
+
+@pytest.fixture
+def files(monkeypatch):
+    """Содержимое файла в Telegram — его file_id."""
+    async def get_file(self, file_id, **kw):
+        class File:
+            async def download_as_bytearray(self):
+                return bytearray(file_id.encode())
+        return File()
+
+    monkeypatch.setattr(type(bot.build_app().bot), "get_file", get_file)
+    monkeypatch.setattr(bot, "ALBUM_WAIT", 0.01)
+
+
+def test_album_is_one_question(chat, claude, files):
+    send_album(chat, *(photo(f"p{i}", **({"caption": "проверь"} if i == 0 else {})) for i in range(10)))
+    assert chat.texts == ["Ответ"]
+    [[question]] = claude.requests
+    *images, text = question["content"]
+    assert text["text"] == "проверь"
+    assert [base64.b64decode(b["source"]["data"]) for b in images] == [f"p{i}".encode() for i in range(10)]
+    assert db.get(chat.uid)["ai_count"] == 1
+    assert len(bot._hits[chat.uid]) == 1
+
+
+def test_album_skips_only_the_bad_file(chat, claude, files):
+    heic = {"document": {"file_id": "h", "file_unique_id": "h", "file_name": "a.heic", "mime_type": "image/heic", "file_size": 5}}
+    send_album(chat, heic, photo("ok"))
+    assert "JPEG" in chat.texts[0]
+    assert chat.texts[1:] == ["Ответ"]
+    assert len(claude.requests[0][0]["content"]) == 2
+
+
+def test_album_respects_daily_limit(chat, claude, files):
+    for _ in range(bot.DAILY_AI_LIMIT):
+        db.ai_inc(chat.uid, datetime.now(bot.TZ).date().isoformat())
+    send_album(chat, photo("a"), photo("b"))
+    assert not claude.requests
+    assert ["лимит вопросов" in t for t in chat.texts] == [True]
 
 
 # ---------------------------------------------------------------- токен

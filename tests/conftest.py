@@ -171,7 +171,7 @@ def claude(monkeypatch) -> SimpleNamespace:
     fake = SimpleNamespace(answer="Ответ", requests=[])
 
     async def run(model, system, messages, tools=None):
-        fake.requests.append(messages)
+        fake.requests.append(list(messages))
         await asyncio.sleep(0)
         return fake.answer
 
