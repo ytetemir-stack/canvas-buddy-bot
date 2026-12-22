@@ -1,5 +1,7 @@
 # 🎓 Canvas Buddy: помощник по учёбе в Canvas LMS (Telegram-бот)
 
+![Canvas Buddy: план на день, оценки, GPA и помощь с домашкой в одном чате Telegram](docs/media/cover-ru.jpg)
+
 [English](README.md) · **Русский**
 
 [![CI](https://github.com/ytetemir-stack/canvas-buddy-bot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ytetemir-stack/canvas-buddy-bot/actions/workflows/ci.yml)
@@ -9,6 +11,16 @@
 **Попробовать:** [@canvas_buddy_kz_bot](https://t.me/canvas_buddy_kz_bot) (для студентов Innotech)
 
 Canvas Buddy — Telegram-бот для студентов, которые учатся в Canvas LMS. Каждый студент подключает свой Canvas, и бот показывает дела на сегодня и ближайшие дедлайны. Он следит за оценками, присылает уведомление о новой оценке вместе с комментарием преподавателя, считает прогноз GPA и показывает посещаемость. Ещё в боте есть ИИ-помощник на Claude: ему можно просто написать, и он решит задачу, напишет и проверит код, сделает черновик и объяснит шаги.
+
+## Демо
+
+[![Смотреть видео со звуком (54 с)](docs/media/canvas-buddy-demo-ru.gif)](docs/media/canvas-buddy-demo-ru.mp4)
+
+[Смотреть видео со звуком (54 с)](docs/media/canvas-buddy-demo-ru.mp4)
+
+![Экраны: план на день, новые оценки, нужный балл, помощь с ИИ, сдача файла](docs/media/screens-ru.jpg)
+
+<sub>Это отрисованные макеты, а не запись с телефона. Сообщения выдал сам код бота на выдуманных данных; ответ ИИ написан вручную для примера. Ещё экраны: [меню](docs/media/menu.jpg), [GPA](docs/media/gpa.jpg).</sub>
 
 ## Что нового
 

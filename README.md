@@ -1,5 +1,7 @@
 # 🎓 Canvas Buddy: a study assistant for Canvas LMS (Telegram bot)
 
+![Canvas Buddy: day plan, grades, GPA and homework help in one Telegram chat](docs/media/cover-en.jpg)
+
 **English** · [Русский](README.ru.md)
 
 [![CI](https://github.com/ytetemir-stack/canvas-buddy-bot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ytetemir-stack/canvas-buddy-bot/actions/workflows/ci.yml)
@@ -9,6 +11,16 @@
 **Try it:** [@canvas_buddy_kz_bot](https://t.me/canvas_buddy_kz_bot) (for students on Innotech's Canvas)
 
 Canvas Buddy is a Telegram bot for university students who use Canvas LMS. Each student connects their own Canvas account. The bot then shows today's work and upcoming deadlines, tracks grades and messages the student when a new grade or teacher comment appears, estimates GPA, and reports attendance. It also has an AI assistant built on Claude: students can simply message the bot and it solves problems, writes and reviews code, drafts work and explains each step.
+
+## Demo
+
+[![Watch the video with sound (54 s)](docs/media/canvas-buddy-demo-en.gif)](docs/media/canvas-buddy-demo-en.mp4)
+
+[Watch the video with sound (54 s)](docs/media/canvas-buddy-demo-en.mp4)
+
+![Screens: day plan, new grades, score needed, AI help, file submission](docs/media/screens-en.jpg)
+
+<sub>Rendered mockups, not phone recordings. The messages were produced by the bot's own code on made-up data and translated into English for this demo; the bot itself speaks Russian. The AI answer is a hand-written sample. More screens: [menu](docs/media/menu-en.jpg), [GPA](docs/media/gpa-en.jpg).</sub>
 
 ## What's new
 
