@@ -8,6 +8,7 @@ import asyncio
 import base64
 import html
 import logging
+import math
 import os
 import re
 import time
@@ -23,6 +24,7 @@ import canvas
 import db
 import exams
 import teachers
+import tghtml
 import tutor
 from gpa import (
     PASS_PCT,
@@ -51,6 +53,7 @@ MAX_USERS = int(os.environ.get("MAX_USERS", "500"))             # максиму
 CONNECT_TRIES_PER_HOUR = 5
 AI_PARALLEL = int(os.environ.get("AI_PARALLEL", "5"))           # одновременных запросов к Claude на весь бот
 MAX_TEXT_FOR_AI = 6000                                          # символов в одном сообщении к ИИ
+AI_IMAGES = {"image/jpeg", "image/png", "image/gif", "image/webp"}  # что понимает Claude (HEIC с айфона — нет)
 MAX_FILE_FOR_AI = 10 * 1024 * 1024                              # файл к ИИ до 10 МБ
 DAILY_AI_LIMIT = int(os.environ.get("DAILY_AI_LIMIT", "20") or 0)
 TZ = timezone(timedelta(hours=float(os.environ.get("TZ_OFFSET", "5"))))
@@ -119,22 +122,9 @@ def fmt_score(score, possible) -> str:
     return s
 
 
-def chunks(text: str, limit: int = 3900) -> list[str]:
-    out = []
-    while len(text) > limit:
-        cut = text.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = limit
-        out.append(text[:cut])
-        text = text[cut:].lstrip("\n")
-    if text:
-        out.append(text)
-    return out
-
-
 async def send(bot, chat_id: int, text: str, **kw) -> None:
-    """HTML-сообщение; если Telegram не разобрал разметку — тем же текстом без тегов."""
-    parts = chunks(text)
+    """HTML-сообщение, длинное — по частям; если Telegram не разобрал разметку — тем же текстом без тегов."""
+    parts = tghtml.split(text)
     markup = kw.pop("reply_markup", None)
     for i, part in enumerate(parts):
         if i == len(parts) - 1 and markup is not None:
@@ -145,8 +135,15 @@ async def send(bot, chat_id: int, text: str, **kw) -> None:
         except BadRequest as e:
             if "parse" not in str(e).lower() and "tag" not in str(e).lower():
                 raise
-            plain = html.unescape(re.sub(r"<[^>]+>", "", part))
-            await bot.send_message(chat_id, plain, disable_web_page_preview=True, **kw)
+            await bot.send_message(chat_id, tghtml.plain(part), disable_web_page_preview=True, **kw)
+
+
+async def ack(q, text: str | None = None) -> None:
+    """Ответ на нажатие кнопки. Если Telegram его уже не ждёт (бот перезапускался), само действие всё равно выполняем."""
+    try:
+        await q.answer(text)
+    except BadRequest as e:
+        log.info("Ответ на кнопку не принят: %s", e)
 
 
 CONNECT_HELP = f"""<b>Как подключить Canvas</b> (1 минута)
@@ -209,16 +206,17 @@ async def notify_admins(bot, text: str) -> None:
 
 def guard(fn=None, *, need_canvas: bool = True):
     """Регистрирует пользователя, проверяет блокировку и подключение Canvas.
-    Токен текущего пользователя кладёт в ctx.user_data["_tok"]."""
+    Токен текущего пользователя кладёт в ctx.user_data["_tok"].
+    nested=True — вызов из другого обработчика: это то же сообщение, второй раз в лимит частоты его не считаем."""
     if fn is None:
         return lambda f: guard(f, need_canvas=need_canvas)
 
-    async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE, *, nested: bool = False):
         u = update.effective_user
         msg = update.effective_message
         if not u or not update.effective_chat or update.effective_chat.type != "private":
             return
-        rc = rate_check(u.id)
+        rc = "ok" if nested else rate_check(u.id)
         if rc != "ok":
             if update.callback_query:
                 try:
@@ -251,10 +249,11 @@ def guard(fn=None, *, need_canvas: bool = True):
         if msg and msg.text and msg.text.startswith("/") and fn.__name__ != "cmd_idea":
             ctx.user_data.pop("await_idea", None)  # другая команда отменяет ожидание идеи
             ctx.user_data.pop("await_files", None)
+            ctx.user_data.pop("await_submit", None)
         ctx.user_data["_tok"] = db.token(user) if user.get("token_ok") else None
         if need_canvas and not ctx.user_data["_tok"]:
             if update.callback_query:
-                await update.callback_query.answer()
+                await ack(update.callback_query)
             text = ("Canvas больше не принимает ваш токен — подключите заново.\n\n" if user.get("canvas_token") else "Сначала подключите свой Canvas.\n\n") + CONNECT_HELP
             ctx.user_data["await_token"] = True
             await send(ctx.bot, update.effective_chat.id, text)
@@ -268,7 +267,9 @@ def guard(fn=None, *, need_canvas: bool = True):
             await msg.reply_text(f"⚠️ Canvas: {e}")
         except tutor.TutorError as e:
             await msg.reply_text(f"⚠️ {e}")
-        except Exception:
+        except Exception as e:
+            if isinstance(e, BadRequest) and "not modified" in str(e):
+                return  # кнопку нажали дважды: всё уже показано
             log.exception("Ошибка в обработчике")
             await msg.reply_text("⚠️ Что-то пошло не так. Попробуйте ещё раз чуть позже.")
     return wrapper
@@ -364,6 +365,12 @@ async def deadlines_text(tok: str, days: int = 14) -> str:
     return "\n".join(lines)
 
 
+def raise_if_down(results: list) -> None:
+    """Если Canvas не ответил ни по одному курсу, говорим об этом, а не «оценок нет»."""
+    if results and all(isinstance(r, canvas.CanvasUnavailable) for r in results):
+        raise results[0]
+
+
 async def all_graded(tok: str) -> tuple[list[dict], list[dict]]:
     """(курсы, все оценённые работы с полями course_name)."""
     cs = await canvas.courses(tok)
@@ -380,6 +387,7 @@ async def all_graded(tok: str) -> tuple[list[dict], list[dict]]:
                 continue
             s["course_name"] = c.get("course_code") or c.get("name")
             subs.append(s)
+    raise_if_down(results)
     subs.sort(key=lambda s: s.get("graded_at") or "", reverse=True)
     return cs, subs
 
@@ -455,6 +463,7 @@ ATT_RE = re.compile(os.environ.get("ATTENDANCE_PATTERN", "").strip() or r"roll\s
 async def attendance_text(tok: str) -> str:
     cs = await canvas.courses(tok)
     results = await asyncio.gather(*(canvas.attendance_submissions(tok, c["id"], ATT_RE) for c in cs), return_exceptions=True)
+    raise_if_down(results)
     lines = ["<b>🙋 Посещаемость по курсам</b>"]
     found = 0
     for c, r in zip(cs, results):
@@ -519,9 +528,13 @@ async def check_grades(app: Application, user: dict) -> int:
             if k in seen or not first_run:
                 new.append(s)
             seen[k] = sub_key(s)
-    db.set_json(user["tg_id"], "seen_grades", seen)
-    db.set_field(user["tg_id"], "grades_initialized", 1)
+
+    def remember() -> None:
+        db.set_json(user["tg_id"], "seen_grades", seen)
+        db.set_field(user["tg_id"], "grades_initialized", 1)
+
     if first_run or not new or not user.get("notify_grades"):
+        remember()
         return 0
     text = "<b>🔔 Новые оценки</b>\n" + "\n".join(sub_line(s) for s in new[:15])
     for s in new[:15]:
@@ -529,6 +542,7 @@ async def check_grades(app: Application, user: dict) -> int:
         if comments:
             text += f"\n💬 <i>{esc((s.get('assignment') or {}).get('name'))}</i>: {esc(comments[-1][:500])}"
     await send(app.bot, user["tg_id"], text)
+    remember()  # только после отправки: если Telegram не принял сообщение, пришлём в следующий раз
     return len(new)
 
 
@@ -577,18 +591,31 @@ async def send_morning(app: Application, user: dict) -> None:
 
 
 async def morning_loop(app: Application) -> None:
-    """Раз в минуту: кому сейчас пора присылать утренний план (у каждого своё время)."""
+    """Раз в минуту: кому сейчас пора присылать утренний план (у каждого своё время).
+    Рассылка идёт отдельными задачами: если Canvas тормозит, цикл не пропустит следующие минуты."""
+    sem = asyncio.Semaphore(4)
+    running: set[asyncio.Task] = app.bot_data.setdefault("mailing", set())
+
+    async def one(user: dict, job) -> None:
+        async with sem:
+            await _for_user(app, user, job)
+
+    def start(user: dict, job) -> None:
+        task = asyncio.create_task(one(user, job))
+        running.add(task)
+        task.add_done_callback(running.discard)
+
     while True:
         now = datetime.now(TZ)
         await asyncio.sleep(60 - now.second + 1)
         hhmm = datetime.now(TZ).strftime("%H:%M")
         users = [u for u in db.all_connected() if (u.get("morning") or "") == hhmm]
         for u in users:
-            await _for_user(app, u, send_morning)
+            start(u, send_morning)
         if datetime.now(TZ).weekday() == 6 and hhmm == WEEKLY_TIME:
             for u in db.all_connected():
                 if u.get("weekly", 1):
-                    await _for_user(app, u, send_weekly)
+                    start(u, send_weekly)
 
 
 # ================================================================ напоминания о дедлайнах
@@ -644,8 +671,8 @@ async def check_reminders(app: Application, user: dict) -> int:
         due_list.append((left, it))
     # чистим старые записи
     seen = {k: v for k, v in seen.items() if (canvas.parse_dt(v) or now) > now - timedelta(days=2)}
-    db.set_json(user["tg_id"], "seen_reminders", seen)
     if not due_list:
+        db.set_json(user["tg_id"], "seen_reminders", seen)
         return 0
     due_list.sort(key=lambda x: x[0])
     lines = ["<b>⏰ Скоро дедлайн</b>"]
@@ -653,6 +680,7 @@ async def check_reminders(app: Application, user: dict) -> int:
         lines.append(f"⌛ осталось <b>{fmt_left(left)}</b>\n" + item_line(it))
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Когда напоминать", callback_data="set:rem")]])
     await send(app.bot, user["tg_id"], "\n".join(lines), reply_markup=kb)
+    db.set_json(user["tg_id"], "seen_reminders", seen)  # после отправки, чтобы не потерять напоминание
     return len(due_list)
 
 
@@ -681,9 +709,19 @@ async def check_announcements(app: Application, user: dict) -> int:
         keep[k] = v
         if not first and seen.get(k) != v and c.get("workflow_state") == "unread":
             new_convs.append(c)
-    db.set_json(user["tg_id"], "seen_announce", keep)
+    to_send = sorted(new_anns, key=lambda a: a.get("posted_at") or "")[:5]
+    # что ещё не отправлено, помним по-старому: если Telegram не примет сообщение, пришлём в следующий раз
+    unsent = {f"a{a['id']}" for a in to_send} | {f"c{c['id']}" for c in new_convs[:5]}
+
+    def remember(key: str | None = None) -> None:
+        unsent.discard(key)
+        state = {k: v for k, v in keep.items() if k not in unsent}
+        state.update({k: seen[k] for k in unsent if k in seen})
+        db.set_json(user["tg_id"], "seen_announce", state)
+
+    remember()
     db.set_field(user["tg_id"], "announce_initialized", 1)
-    for a in sorted(new_anns, key=lambda a: a.get("posted_at") or "")[:5]:
+    for a in to_send:
         body = canvas.html_to_text(a.get("message"))
         if len(body) > 900:
             body = body[:900].rsplit(" ", 1)[0] + "…"
@@ -694,6 +732,7 @@ async def check_announcements(app: Application, user: dict) -> int:
         if url:
             text += f'\n\n<a href="{esc(url)}">Открыть в Canvas</a>'
         await send(app.bot, user["tg_id"], text)
+        remember(f"a{a['id']}")
     for c in new_convs[:5]:
         who = ", ".join(p.get("name", "") for p in (c.get("participants") or [])
                         if p.get("name") and p.get("name") != user.get("canvas_name"))
@@ -705,6 +744,7 @@ async def check_announcements(app: Application, user: dict) -> int:
                 + f"\n<b>{esc(c.get('subject') or 'без темы')}</b>\n\n{esc(msg)}"
                 + f'\n\n<a href="{canvas.CANVAS_URL}/conversations">Ответить в Canvas</a>')
         await send(app.bot, user["tg_id"], text)
+        remember(f"c{c['id']}")
     return len(new_anns) + len(new_convs)
 
 
@@ -796,7 +836,7 @@ def need_text(course: dict, calc: dict) -> str:
         elif x > 1:
             res = "❌ уже не получится"
         else:
-            res = f"<b>{x * 100:.0f}%</b>"
+            res = f"<b>{math.ceil(x * 100 - 1e-6)}%</b>"  # вверх: с 92% при нужных 92.4% не хватит
         lines.append(f"• {letter} (от {lo:g}%){' — минимум, чтобы сдать' if lo == PASS_PCT else ''}: {res}")
     lines.append("\n<i>Считаю по весам заданий в Canvas. Если преподаватель добавит новые задания или поменяет веса, "
                  "расчёт изменится.</i>")
@@ -821,7 +861,7 @@ async def cmd_need(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard
 async def on_need(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await ack(q)
     val = q.data.split(":")[1]
     tok = T(ctx)
     if val == "list":
@@ -924,13 +964,15 @@ async def load_course_files(ctx, tok: str, cid: int) -> list[dict]:
         return hit[1]
     try:
         files = await canvas.course_files(tok, cid)
-    except canvas.TokenInvalid:
+    except (canvas.TokenInvalid, canvas.CanvasUnavailable):
         raise
     except canvas.CanvasError:
         files = []
     if not files:  # вкладка «Файлы» закрыта — ищем в модулях
         try:
             files = await canvas.module_files(tok, cid)
+        except (canvas.TokenInvalid, canvas.CanvasUnavailable):
+            raise
         except canvas.CanvasError:
             files = []
     cache[cid] = (datetime.now(UTC), files)
@@ -947,6 +989,8 @@ def file_buttons(files: list[dict], cid: int) -> InlineKeyboardMarkup:
 
 async def courses_picker(tok: str, prefix: str) -> InlineKeyboardMarkup:
     cs = await canvas.courses(tok)
+    if not cs:
+        raise canvas.CanvasError("активных курсов не нашёл.")
     return InlineKeyboardMarkup([[InlineKeyboardButton((c.get("name") or "")[:60], callback_data=f"{prefix}:{c['id']}")]
                                  for c in cs[:20]])
 
@@ -965,11 +1009,11 @@ async def on_files(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kind = parts[1]
     tok = T(ctx)
     if kind == "list":
-        await q.answer()
+        await ack(q)
         await q.message.reply_text("📁 В каком предмете искать?", reply_markup=await courses_picker(tok, "mat:c"))
         return
     if kind == "c":
-        await q.answer()
+        await ack(q)
         cid = int(parts[2])
         name = next((c.get("name") for c in await canvas.courses(tok) if c["id"] == cid), "")
         ctx.user_data["await_files"] = {"cid": cid, "name": name}
@@ -979,7 +1023,7 @@ async def on_files(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                                       [InlineKeyboardButton("⬅️ Другой предмет", callback_data="mat:list")]]))
         return
     if kind == "n":
-        await q.answer()
+        await ack(q)
         cid = int(parts[2])
         ctx.user_data.pop("await_files", None)
         files = await load_course_files(ctx, tok, cid)
@@ -990,7 +1034,7 @@ async def on_files(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.message.reply_text("🆕 Последние файлы курса — нажмите, чтобы получить:", reply_markup=file_buttons(files, cid))
         return
     if kind == "f":
-        await q.answer("Загружаю…")
+        await ack(q, "Загружаю…")
         await send_canvas_file(ctx, update.effective_chat.id, tok, int(parts[2]))
 
 
@@ -1029,7 +1073,11 @@ async def send_canvas_file(ctx, chat_id: int, tok: str, file_id: int) -> None:
     if data is None:
         await send(ctx.bot, chat_id, f"Файл «{esc(name)}» слишком большой для Telegram. <a href=\"{esc(url)}\">Скачать</a>")
         return
-    await ctx.bot.send_document(chat_id, document=data, filename=f.get("filename") or name, caption=name[:1000])
+    if not data:
+        await send(ctx.bot, chat_id, f"Файл «{esc(name)}» пустой: в нём 0 байт. <a href=\"{page}\">Открыть в Canvas</a>")
+        return
+    # display_name — имя, которое видит студент; filename в Canvas бывает закодирован (Lecture+5.pdf, %D0%9B…)
+    await ctx.bot.send_document(chat_id, document=data, filename=name, caption=name[:1000])
 
 
 # ================================================================ сдача домашки файлом
@@ -1058,17 +1106,19 @@ async def check_submittable(tok: str, cid: int, aid: int) -> tuple[dict, str | N
 @guard
 async def on_submit(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    action = q.data.split(":")[1]
+    action, *ids = q.data.split(":")[1:]
     tok = T(ctx)
-    hw = ctx.user_data.get("hw") or {}
+    pending = ctx.user_data.setdefault("pending_submit", {})  # номер сообщения с файлом → что сдаём
     if action == "no":
-        await q.answer("Отменено")
+        await ack(q, "Отменено")
         ctx.user_data.pop("await_submit", None)
-        ctx.user_data.pop("pending_submit", None)
+        if ids:
+            pending.pop(ids[0], None)
         await q.edit_message_text("Отменил, ничего не сдано.")
         return
     if action == "start":
-        await q.answer()
+        await ack(q)
+        hw = await select_hw(ctx, ids)
         if not hw.get("aid"):
             await q.message.reply_text("Сначала выберите задание: /hw")
             return
@@ -1086,20 +1136,21 @@ async def on_submit(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена", callback_data="sub:no")]]))
         return
     if action == "yes":
-        pend = ctx.user_data.pop("pending_submit", None)
-        ctx.user_data.pop("await_submit", None)
+        pend = pending.pop(ids[0], None) if ids else None
         if not pend:
-            await q.answer("Нечего сдавать")
+            await ack(q, "Нечего сдавать")
             return
-        await q.answer("Сдаю…")
+        if (ctx.user_data.get("await_submit") or {}).get("aid") == pend["aid"]:
+            ctx.user_data.pop("await_submit", None)
+        await ack(q, "Сдаю…")
         await q.edit_message_text(f"⏳ Загружаю «{pend['file_name']}» в Canvas…")
         a, why = await check_submittable(tok, pend["cid"], pend["aid"])
         if why:
             await q.edit_message_text(f"⚠️ {why}")
             return
-        f = await ctx.bot.get_file(pend["file_id"])
-        data = bytes(await f.download_as_bytearray())
         try:
+            f = await ctx.bot.get_file(pend["file_id"])
+            data = bytes(await f.download_as_bytearray())
             await canvas.submit_file(tok, pend["cid"], pend["aid"], pend["file_name"], data, pend["mime"])
             sub = await canvas.my_submission(tok, pend["cid"], pend["aid"])
         except canvas.TokenInvalid:
@@ -1136,14 +1187,17 @@ async def take_submission_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -
         return
     sub = await canvas.my_submission(T(ctx), st["cid"], st["aid"])
     already = sub.get("submitted_at") and sub.get("workflow_state") != "unsubmitted"
-    ctx.user_data["pending_submit"] = {**st, "file_id": doc.file_id, "file_name": name,
-                                       "mime": doc.mime_type or "application/octet-stream"}
+    pending = ctx.user_data.setdefault("pending_submit", {})
+    key = str(m.message_id)  # у каждого файла своя кнопка «Да, сдать»
+    pending[key] = {**st, "file_id": doc.file_id, "file_name": name, "mime": doc.mime_type or "application/octet-stream"}
+    for old in list(pending)[:-5]:
+        del pending[old]
     text = (f"📤 <b>Сдать этот файл?</b>\n\nФайл: <b>{esc(name)}</b>\nЗадание: <b>{esc(st['name'])}</b>\n"
             + (f"Курс: {esc(st['course'])}\n" if st.get("course") else "")
             + ("\n⚠️ Вы уже сдавали это задание. Будет новая попытка, преподаватель увидит последнюю.\n" if already else ""))
     await send(ctx.bot, update.effective_chat.id, text,
-               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да, сдать", callback_data="sub:yes"),
-                                                   InlineKeyboardButton("Отмена", callback_data="sub:no")]]))
+               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да, сдать", callback_data=f"sub:yes:{key}"),
+                                                   InlineKeyboardButton("Отмена", callback_data=f"sub:no:{key}")]]))
 
 
 # ================================================================ экзамены
@@ -1239,7 +1293,7 @@ async def cmd_calendar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard(need_canvas=False)
 async def on_calendar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await ack(q)
     sem = q.data.split(":")[1]
     await q.edit_message_text(calendar_text(sem), parse_mode=ParseMode.HTML, reply_markup=calendar_kb(sem))
 
@@ -1257,7 +1311,7 @@ async def cmd_exams(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard(need_canvas=False)
 async def on_group(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await ack(q)
     val = q.data.split(":")[1]
     if val == "ask":
         await q.message.reply_text("В какой вы группе?", reply_markup=group_picker())
@@ -1296,14 +1350,18 @@ async def cmd_teachers(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("В какой вы группе?", reply_markup=group_picker("grpt"))
         return
     await send(ctx.bot, update.effective_chat.id, teachers_text(group),
-               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("👥 Сменить группу", callback_data="grp:ask")]]))
+               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("👥 Сменить группу", callback_data="grpt:ask")]]))
 
 
 @guard(need_canvas=False)
 async def on_group_teachers(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
-    group = int(q.data.split(":")[1])
+    await ack(q)
+    val = q.data.split(":")[1]
+    if val == "ask":
+        await q.message.reply_text("В какой вы группе?", reply_markup=group_picker("grpt"))
+        return
+    group = int(val)
     db.set_field(update.effective_user.id, "group_no", group)
     try:
         await q.edit_message_text(f"✅ Ваша группа: {group}-я")
@@ -1460,7 +1518,7 @@ async def cmd_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard(need_canvas=False)
 async def on_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await ack(q)
     uid = update.effective_user.id
     action = q.data.split(":")[1]
     if action == "on":
@@ -1555,19 +1613,19 @@ async def on_settings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     action = q.data.split(":", 1)[1]
     if action == "morning":
         db.set_field(uid, "morning", "" if user.get("morning") else "08:00")
-        await q.answer()
+        await ack(q)
     elif action == "moff":  # кнопка под утренним планом
         db.set_field(uid, "morning", "")
-        await q.answer("Утренний план выключен")
+        await ack(q, "Утренний план выключен")
         await q.edit_message_reply_markup(InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Настройки", callback_data="set:open")]]))
         await ctx.bot.send_message(uid, "🔕 Утренний план больше не придёт. Включить снова: ⚙️ Настройки или /morning 08:00")
         return
     elif action.startswith("t") and action[1:] in MORNING_TIMES:
         db.set_field(uid, "morning", action[1:])
-        await q.answer(f"План будет в {action[1:]}")
+        await ack(q, f"План будет в {action[1:]}")
     elif action == "notify":
         db.set_field(uid, "notify_grades", 0 if user.get("notify_grades") else 1)
-        await q.answer()
+        await ack(q)
     elif action in ("rem", "rhoff") or (action.startswith("rh") and action[2:].isdigit()):
         if action == "rhoff":
             db.set_field(uid, "remind_hours", "")
@@ -1576,7 +1634,7 @@ async def on_settings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             hs = set(remind_hours(user))
             hs ^= {h}
             db.set_field(uid, "remind_hours", ",".join(str(x) for x in sorted(hs)))
-        await q.answer()
+        await ack(q)
         text, kb = remind_view(db.get(uid))
         try:
             if action == "rem" and q.message and "Скоро дедлайн" in (q.message.text or ""):
@@ -1588,42 +1646,42 @@ async def on_settings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     elif action == "ann":
         db.set_field(uid, "notify_announce", 0 if user.get("notify_announce", 1) else 1)
-        await q.answer()
+        await ack(q)
     elif action == "week":
         db.set_field(uid, "weekly", 0 if user.get("weekly", 1) else 1)
-        await q.answer()
+        await ack(q)
     elif action == "woff":  # кнопка под итогом недели
         db.set_field(uid, "weekly", 0)
-        await q.answer("Итог недели выключен")
+        await ack(q, "Итог недели выключен")
         await q.edit_message_reply_markup(InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Настройки", callback_data="set:open")]]))
         return
     elif action == "back":
-        await q.answer()
+        await ack(q)
     elif action == "conn":
-        await q.answer()
+        await ack(q)
         ctx.user_data["await_token"] = True
         await send(ctx.bot, uid, CONNECT_HELP)
         return
     elif action == "disc":
-        await q.answer()
+        await ack(q)
         await q.message.reply_text("Точно отключить Canvas? Токен и данные об оценках будут удалены.",
                                    reply_markup=InlineKeyboardMarkup([[
                                        InlineKeyboardButton("Да, отключить", callback_data="set:discyes"),
                                        InlineKeyboardButton("Отмена", callback_data="set:open")]]))
         return
     elif action == "discyes":
-        await q.answer("Canvas отключён")
+        await ack(q, "Canvas отключён")
         db.forget(uid)
         for k in ("history", "hw", "_tok"):
             ctx.user_data.pop(k, None)
     elif action == "ai":
-        await q.answer()
+        await ack(q)
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да, преподаватель разрешил", callback_data="ai:on")],
                                    [InlineKeyboardButton("Отмена", callback_data="ai:cancel")]])
         await send(ctx.bot, uid, AI_CONFIRM, reply_markup=kb)
         return
     elif action == "open":
-        await q.answer()
+        await ack(q)
         text, kb = settings_view(db.get(uid))
         await send(ctx.bot, uid, text, reply_markup=kb)
         return
@@ -1676,7 +1734,8 @@ async def cmd_block(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Формат: /block 123456789")
         return
     val = 1 if update.message.text.startswith("/block") else 0
-    db.ensure(int(ctx.args[0]), "")
+    if not db.get(int(ctx.args[0])):  # у знакомого пользователя не затираем ник
+        db.ensure(int(ctx.args[0]), "")
     db.set_field(int(ctx.args[0]), "blocked", val)
     await update.message.reply_text("Заблокирован." if val else "Разблокирован.")
 
@@ -1705,6 +1764,10 @@ async def cmd_grades(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 @guard
 async def cmd_analyze(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await ai_slot(update, _analyze(update, ctx))
+
+
+async def _analyze(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat.id
     if not await ai_allowed(update, ctx):
         return
@@ -1765,7 +1828,7 @@ async def cmd_credits(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     args = ctx.args or []
     if args and args[0].lower() == "reset":
         db.set_json(uid, "credits", {})
-        await update.message.reply_text("Кредиты сброшены: все курсы снова с одинаковым весом.")
+        await update.message.reply_text("Ваши кредиты сброшены: снова считаю по учебному плану.")
         return
     if len(args) >= 2:
         code, val = " ".join(args[:-1]), args[-1].replace(",", ".")
@@ -1774,7 +1837,7 @@ async def cmd_credits(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             num = float(val)
         except ValueError:
             num = None
-        if not key or num is None or num < 0:
+        if not key or num is None or not 0 <= num < 1000:  # заодно отсекает nan и inf
             await update.message.reply_text("Формат: /credits КОД_КУРСА 5 (коды — в списке /credits)")
             return
         credits[key] = num
@@ -1792,7 +1855,7 @@ async def cmd_credits(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         lines.append(f"• <code>{esc(k)}</code> — {esc(c.get('name'))}: <b>{val}</b>")
     lines.append("\nЗадать: <code>/credits КОД 5</code> · не учитывать курс: <code>/credits КОД 0</code> · сбросить: <code>/credits reset</code>")
     if credits:
-        lines.append("<i>Курсы без кредитов в GPA не входят.</i>")
+        lines.append("<i>Курсы с 0 кредитов в GPA не входят.</i>")
     await send(ctx.bot, update.effective_chat.id, "\n".join(lines))
 
 
@@ -1829,7 +1892,7 @@ async def cmd_hw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             for _, label, it, aid in shown + upcoming[:29 - len(shown)]]
     rows.append([InlineKeyboardButton(f"📂 Просроченные больше {OVERDUE_DAYS} дн.", callback_data="hwold")])
     rows.append([InlineKeyboardButton("📚 Все задания по предмету", callback_data="hwc:list")])
-    head = "Выберите задание:" if len(rows) > 1 else "Заданий на ближайшие 3 недели нет. Можно просто задать вопрос текстом."
+    head = "Выберите задание:" if len(rows) > 2 else "Заданий на ближайшие 3 недели нет. Можно просто задать вопрос текстом."
     if overdue:
         head = f"❗ Просрочено и не сдано за последние {OVERDUE_DAYS} дн.: {len(overdue)}, они сверху.\n\nВыберите задание:"
     await update.effective_message.reply_text(head, reply_markup=InlineKeyboardMarkup(rows))
@@ -1856,7 +1919,7 @@ def assignment_label(a: dict, now: datetime) -> tuple[int, str]:
 async def on_hw_course(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """«📚 Все задания по предмету»: полный список заданий курса, включая задания без срока и дальние."""
     q = update.callback_query
-    await q.answer()
+    await ack(q)
     val = q.data.split(":")[1]
     tok = T(ctx)
     if val == "list":
@@ -1894,7 +1957,7 @@ def hw_aid(it: dict):
 async def on_hw_old(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Кнопка «📂 Просроченные»: несданные задания, просроченные больше чем на OVERDUE_DAYS (до 120 дней назад)."""
     q = update.callback_query
-    await q.answer()
+    await ack(q)
     now = datetime.now(TZ)
     items = await canvas.planner(T(ctx), now - timedelta(days=120), now - timedelta(days=OVERDUE_DAYS))
     old = []
@@ -1925,21 +1988,18 @@ HW_ACTIONS = {
 }
 
 
-def hw_keyboard(can_submit: bool = False) -> InlineKeyboardMarkup:
-    b = [InlineKeyboardButton(v[0], callback_data=f"act:{k}") for k, v in HW_ACTIONS.items()]
+def hw_keyboard(cid: int, aid: int, can_submit: bool = False) -> InlineKeyboardMarkup:
+    b = [InlineKeyboardButton(v[0], callback_data=f"act:{k}:{cid}:{aid}") for k, v in HW_ACTIONS.items()]
     rows = [b[:2], b[2:]]
     if can_submit:
-        rows.append([InlineKeyboardButton("📤 Сдать файл в Canvas", callback_data="sub:start")])
+        rows.append([InlineKeyboardButton("📤 Сдать файл в Canvas", callback_data=f"sub:start:{cid}:{aid}")])
     return InlineKeyboardMarkup(rows)
 
 
-@guard
-async def on_hw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    _, cid, aid = q.data.split(":")
-    a = await canvas.assignment(T(ctx), int(cid), int(aid))
-    course = next((c for c in await canvas.courses(T(ctx)) if c["id"] == int(cid)), {})
+async def open_hw(ctx: ContextTypes.DEFAULT_TYPE, cid: int, aid: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Делает задание текущим (разговор с репетитором начинается заново). Возвращает карточку и кнопки."""
+    a = await canvas.assignment(T(ctx), cid, aid)
+    course = next((c for c in await canvas.courses(T(ctx)) if c["id"] == cid), {})
     desc = canvas.html_to_text(a.get("description"))
     due = canvas.parse_dt(a.get("due_at"))
     ctx_lines = [
@@ -1965,27 +2025,49 @@ async def on_hw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx_lines.append("Это тест/экзам, срок уже прошёл: можно разбирать вопросы и ошибки студента для работы над ошибками.")
     ctx_lines.append("Описание:\n" + (desc[:15000] or "(описание пустое — возможно, задание в приложенном файле)"))
     ctx.user_data["hw"] = {"title": a.get("name"), "context": "\n".join(ctx_lines), "url": a.get("html_url"),
-                           "test_open": bool(is_test and not closed), "cid": int(cid), "aid": int(aid),
+                           "test_open": bool(is_test and not closed), "cid": cid, "aid": aid,
                            "course": course.get("name", "")}
     can_submit = "online_upload" in (a.get("submission_types") or []) and not is_test and not a.get("locked_for_user")
     ctx.user_data["history"] = []
 
     preview = desc[:1200] + ("…" if len(desc) > 1200 else "")
     text = (f"<b>📝 {esc(a.get('name'))}</b>\n<i>{esc(course.get('name', ''))}</i>\n"
-            f"Срок: <b>{esc(fmt_when(due))}</b> · {esc(a.get('points_possible') or '—')} б.\n\n"
+            f"Срок: <b>{esc(fmt_when(due))}</b> · {fmt_score(a.get('points_possible') or None, None)} б.\n\n"
             f"{esc(preview) or '<i>Описание пустое — задание, скорее всего, в файле. Пришлите его сюда фото или PDF.</i>'}\n\n"
             + ("🔒 <b>Это открытый тест/экзам.</b> С ответами на его вопросы не помогу, но объясню темы и помогу подготовиться.\n\n"
                if is_test and not closed else "")
             + "Что делаем? Можно и просто написать вопрос.")
-    await send(ctx.bot, update.effective_chat.id, text, reply_markup=hw_keyboard(can_submit))
+    return text, hw_keyboard(cid, aid, can_submit)
+
+
+async def select_hw(ctx: ContextTypes.DEFAULT_TYPE, ids: list[str]) -> dict:
+    """Задание, под карточкой которого нажали кнопку: выше в чате может быть карточка другого задания."""
+    for k in ("await_submit", "await_files", "await_idea"):
+        ctx.user_data.pop(k, None)
+    hw = ctx.user_data.get("hw") or {}
+    if ids and [hw.get("cid"), hw.get("aid")] != [int(x) for x in ids]:
+        await open_hw(ctx, int(ids[0]), int(ids[1]))
+        hw = ctx.user_data["hw"]
+    return hw
+
+
+@guard
+async def on_hw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await ack(q)
+    _, cid, aid = q.data.split(":")
+    text, kb = await open_hw(ctx, int(cid), int(aid))
+    for k in ("await_submit", "await_files", "await_idea"):
+        ctx.user_data.pop(k, None)
+    await send(ctx.bot, update.effective_chat.id, text, reply_markup=kb)
 
 
 @guard
 async def on_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
-    key = q.data.split(":")[1]
-    if "hw" not in ctx.user_data:
+    await ack(q)
+    key, *ids = q.data.split(":")[1:]
+    if not await select_hw(ctx, ids):
         await q.message.reply_text("Сначала выберите задание: /hw")
         return
     if key == "check":
@@ -2006,17 +2088,23 @@ async def ai_allowed(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
     return False
 
 
-async def ask_tutor(update: Update, ctx: ContextTypes.DEFAULT_TYPE, content: list[dict]):
+async def ai_slot(update: Update, job) -> None:
+    """Запрос к ИИ: один на человека и не больше AI_PARALLEL на весь бот."""
     uid = update.effective_user.id
     if uid in _ai_busy:
-        await ctx.bot.send_message(update.effective_chat.id, "⏳ Ещё отвечаю на прошлый вопрос, подождите немного.")
+        job.close()
+        await update.effective_message.reply_text("⏳ Ещё отвечаю на прошлый вопрос, подождите немного.")
         return
     _ai_busy.add(uid)
     try:
         async with ai_sem():
-            await _ask_tutor(update, ctx, content)
+            await job
     finally:
         _ai_busy.discard(uid)
+
+
+async def ask_tutor(update: Update, ctx: ContextTypes.DEFAULT_TYPE, content: list[dict]):
+    await ai_slot(update, _ask_tutor(update, ctx, content))
 
 
 async def _ask_tutor(update: Update, ctx: ContextTypes.DEFAULT_TYPE, content: list[dict]):
@@ -2068,7 +2156,7 @@ async def cmd_idea(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard(need_canvas=False)
 async def on_idea_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await ack(q)
     ctx.user_data.pop("await_idea", None)
     ctx.user_data.pop("await_files", None)
     await q.edit_message_text("Хорошо, отменил. Если появится идея, нажмите «💡 Предложить идею».")
@@ -2127,20 +2215,26 @@ async def cmd_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @guard(need_canvas=False)
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     t = update.message.text.strip()
+    m = re.search(canvas.TOKEN_RE, t)
+    if m:  # раньше всего остального: токен не должен уйти в идеи, поиск файлов или ИИ
+        for k in ("await_idea", "await_files"):
+            ctx.user_data.pop(k, None)
+        await try_connect(update, ctx, m.group(0))
+        return
     if t == BTN_FILES:
         ctx.user_data.pop("await_idea", None)
-        await cmd_files(update, ctx)
+        await cmd_files(update, ctx, nested=True)
         return
     if ctx.user_data.get("await_files") and t not in MENU_BUTTONS and ctx.user_data.get("_tok"):
         await files_search(update, ctx, t)
         return
     if t == BTN_TEACH:
         ctx.user_data.pop("await_idea", None)
-        await cmd_teachers(update, ctx)
+        await cmd_teachers(update, ctx, nested=True)
         return
     if t == BTN_IDEA:
         ctx.args = []
-        await cmd_idea(update, ctx)
+        await cmd_idea(update, ctx, nested=True)
         return
     if ctx.user_data.get("await_idea") and t not in MENU_BUTTONS:
         await save_idea(update, ctx, t)
@@ -2149,10 +2243,6 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.pop("await_files", None)
     if t in MENU_BUTTONS:
         ctx.user_data.pop("await_submit", None)
-    m = re.search(canvas.TOKEN_RE, t)
-    if m:
-        await try_connect(update, ctx, m.group(0))
-        return
     if not ctx.user_data.get("_tok"):
         if ctx.user_data.get("await_token") and len(t) > 30 and " " not in t:
             await try_connect(update, ctx, t)
@@ -2165,7 +2255,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
               BTN_EX: cmd_exams, BTN_CAL: cmd_calendar}
     if t in routes:
         ctx.args = []
-        await routes[t](update, ctx)
+        await routes[t](update, ctx, nested=True)
         return
     await ask_tutor(update, ctx, [{"type": "text", "text": t}])
 
@@ -2188,6 +2278,9 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await m.reply_text("Файл больше 10 МБ — для разбора пришлите поменьше (например, нужные страницы).")
             return
         name = (doc.file_name or "").lower()
+        if (doc.mime_type or "").startswith("image/") and doc.mime_type not in AI_IMAGES:
+            await m.reply_text("Такой формат картинки не открою. Пришлите её как фото или в JPEG/PNG.")
+            return
         f = await doc.get_file()
         data = bytes(await f.download_as_bytearray())
         if name.endswith(".pdf") or doc.mime_type == "application/pdf":
@@ -2247,13 +2340,12 @@ async def post_init(app: Application) -> None:
 
 
 async def post_stop(app: Application) -> None:
-    for t in app.bot_data.get("bg", []):
+    for t in [*app.bot_data.get("bg", []), *app.bot_data.get("mailing", ())]:
         t.cancel()
     await canvas.close()
 
 
-def main() -> None:
-    db.init()
+def build_app() -> Application:
     app = (Application.builder().token(BOT_TOKEN).concurrent_updates(True)
            .post_init(post_init).post_stop(post_stop).build())
     app.add_handler(CommandHandler(["start", "help", "menu"], cmd_start))
@@ -2279,9 +2371,9 @@ def main() -> None:
     app.add_handler(CommandHandler(["teachers", "teacher"], cmd_teachers))
     app.add_handler(CommandHandler(["files", "materials"], cmd_files))
     app.add_handler(CallbackQueryHandler(on_files, pattern=r"^mat:(list|[cnf]:\d+)$"))
-    app.add_handler(CallbackQueryHandler(on_submit, pattern=r"^sub:(start|yes|no)$"))
+    app.add_handler(CallbackQueryHandler(on_submit, pattern=r"^sub:(start(:\d+:\d+)?|(yes|no)(:\d+)?)$"))
     app.add_handler(CallbackQueryHandler(on_hw_course, pattern=r"^hwc:(list|\d+)$"))
-    app.add_handler(CallbackQueryHandler(on_group_teachers, pattern=r"^grpt:\d$"))
+    app.add_handler(CallbackQueryHandler(on_group_teachers, pattern=r"^grpt:(\d|ask)$"))
     app.add_handler(CommandHandler(["idea", "feedback"], cmd_idea))
     app.add_handler(CallbackQueryHandler(on_idea_cancel, pattern=r"^idea:cancel$"))
     app.add_handler(CommandHandler("ideas", cmd_ideas))
@@ -2295,11 +2387,18 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_settings, pattern=r"^set:"))
     app.add_handler(CallbackQueryHandler(on_hw, pattern=r"^hw:\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(on_hw_old, pattern=r"^hwold$"))
-    app.add_handler(CallbackQueryHandler(on_action, pattern=r"^act:\w+$"))
+    app.add_handler(CallbackQueryHandler(on_action, pattern=r"^act:\w+(:\d+:\d+)?$"))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, on_file))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    return app
+
+
+def main() -> None:
+    db.init()
+    app = build_app()
     log.info("Бот запущен. Админы: %s, лимит ИИ: %s/день, Canvas: %s", ADMINS or "—", DAILY_AI_LIMIT or "∞", canvas.CANVAS_URL)
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    # правки уже отправленных сообщений не запрашиваем: обработчики рассчитаны на новые сообщения
+    app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
 
 
 if __name__ == "__main__":

@@ -72,6 +72,7 @@ teachers.py Teacher emails per group, matched to the exam timetable
 bot.py      Telegram handlers, menus, per-user background jobs (grade polling, morning digest),
             attendance logic, AI rate limiting, admin commands
 gpa.py      GPA: Innotech grading scale, credits from the curriculum, weighted average (pure, unit-tested)
+tghtml.py   Telegram HTML: repairs broken markup in AI answers, splits long texts without breaking tags
 canvas.py   Async Canvas REST client: pagination, error mapping (401 → token invalid), HTML → text
 db.py       SQLite storage; Fernet encryption of Canvas tokens
 tutor.py    Claude calls: tutor (system prompt with the AI use policy + assignment context) and analysis

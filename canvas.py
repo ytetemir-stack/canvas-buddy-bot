@@ -18,6 +18,13 @@ class TokenInvalid(CanvasError):
     pass
 
 
+class CanvasUnavailable(CanvasError):
+    """Canvas не ответил, ответил ошибкой сервера или просит подождать: стоит повторить позже."""
+
+    def __init__(self) -> None:
+        super().__init__("сейчас не отвечает. Попробуйте через пару минут.")
+
+
 _client: httpx.AsyncClient | None = None
 
 
@@ -53,16 +60,25 @@ async def get(tok: str, path: str, params=None, max_pages: int = 20):
     for _ in range(max_pages):
         if not is_canvas_url(str(url)):
             raise CanvasError("Отказ: попытка отправить токен не на сервер Canvas.")
-        resp = await client().get(url, params=params if first else None, headers={"Authorization": f"Bearer {tok}"})
+        try:
+            resp = await client().get(url, params=params if first else None, headers={"Authorization": f"Bearer {tok}"})
+        except httpx.TransportError as e:
+            raise CanvasUnavailable from e
         first = False
         if resp.status_code == 401:
             raise TokenInvalid("Canvas не принял ваш токен: возможно, он удалён или истёк. Подключите заново: /connect")
+        # при слишком частых запросах Canvas отвечает 429 или 403 с текстом «Rate Limit Exceeded»
+        if resp.status_code >= 500 or resp.status_code == 429 or (resp.status_code == 403 and "rate limit" in resp.text.lower()):
+            raise CanvasUnavailable
         if resp.status_code == 403:
             raise CanvasError(f"Нет доступа к {path} (403).")
         if resp.status_code == 404:
             raise CanvasError(f"Не найдено: {path} (404).")
         resp.raise_for_status()
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as e:  # страница «ведутся работы» вместо JSON
+            raise CanvasUnavailable from e
         if not isinstance(data, list):
             return data
         out.extend(data)
