@@ -74,13 +74,14 @@ bot.py      Telegram handlers, menus, per-user background jobs (grade polling, m
 gpa.py      GPA: Innotech grading scale, credits from the curriculum, weighted average (pure, unit-tested)
 canvas.py   Async Canvas REST client: pagination, error mapping (401 → token invalid), HTML → text
 db.py       SQLite storage; Fernet encryption of Canvas tokens
+backup.py   Database backups: daily and pre-deploy copies, rotation, restore
 tutor.py    Claude calls: tutor (system prompt with the AI use policy + assignment context) and analysis
 ```
 
-Tests: `pip install pytest && python -m pytest` (GPA logic in `tests/`, run in CI on every push).
+Tests: `pip install pytest -r requirements.txt && python -m pytest` (GPA logic and database backups, run in CI on every push).
 
 How it works:
-- **Multi-user and private.** A student sends a personal Canvas access token. The bot validates it against `/users/self`, stores it encrypted and deletes the student's message from the chat right away. `/disconnect` wipes the token and all stored grade data.
+- **Multi-user and private.** A student sends a personal Canvas access token. The bot validates it against `/users/self`, stores it encrypted and deletes the student's message from the chat right away. `/disconnect` wipes the token and all stored grade data; backups that still contain them are deleted within 30 days.
 - **Grade alerts without spam.** On the first poll the bot silently records existing grades. After that it compares `score|grade|graded_at` per submission and only notifies about real changes. A revoked token is detected (HTTP 401), notifications pause, and the student is asked to reconnect.
 - **Abuse protection.** Per-user rate limits with automatic temporary mute, limited `/connect` attempts, one AI request per user at a time and a global AI concurrency cap, size caps on AI input, and a registration cap. Tokens are only sent to the Canvas host over HTTPS. The container runs unprivileged and read-only with resource limits. `/privacy` explains what is stored.
 - **Cost control.** Everything except the tutor and the analysis runs without an LLM. AI requests have a daily limit per student (`DAILY_AI_LIMIT`). Tutor history is trimmed, and older images in the conversation are replaced with placeholders.
@@ -116,7 +117,43 @@ To use another university's Canvas, set `CANVAS_URL` in `.env`. All settings are
 
 ### Auto-deploy
 
-Every push to `main` that touches the code runs [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml): it checks that the code compiles, copies the files to the server over SSH with a dedicated deploy key, and runs [`deploy/deploy.sh`](deploy/deploy.sh). The script backs up the current version, rebuilds the Docker image, recreates the container, waits for the bot to report "Application started" and rolls back to the previous image if it doesn't. `.env` and `data/` are never touched. Server address, user, key and host fingerprint live in GitHub Actions secrets (`SSH_HOST`, `SSH_USER`, `SSH_KEY`, `SSH_KNOWN_HOSTS`).
+Every push to `main` that touches the code runs [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml): it checks that the code compiles, copies the files to the server over SSH with a dedicated deploy key, and runs [`deploy/deploy.sh`](deploy/deploy.sh). The script backs up the current version, rebuilds the Docker image, recreates the container, waits for the bot to report "Application started" and rolls back to the previous image if it doesn't. `.env` is left alone, and the database is copied before the container is replaced (see below). Server address, user, key and host fingerprint live in GitHub Actions secrets (`SSH_HOST`, `SSH_USER`, `SSH_KEY`, `SSH_KNOWN_HOSTS`).
+
+### Database backups
+
+The bot copies its own database, so nothing has to be set up in cron:
+
+| Copy | When | How many are kept |
+|---|---|---|
+| `daily` | every 24 hours, checked hourly; a failure is reported to the admins in Telegram | 7 (`BACKUP_KEEP`) |
+| `deploy` | by `deploy.sh`, right before the container is replaced; if the copy fails, the update is cancelled and the old bot keeps running | 5 |
+| `restore` | the current database, right before a restore | 3 |
+
+Copies are in `data/backups` (names use UTC). They are made with the SQLite backup API while the bot runs and pass an integrity check before older ones are deleted. Copies older than 30 days are deleted too. `/stats` shows the time of the latest one.
+
+**A copy is useless without the key.** Canvas tokens in it are encrypted with `secrets/secret_key`, and the key is never put into the copies. Keep the key somewhere off the server, such as a password manager, and never next to the copies. If the key is lost, settings and ideas can still be restored, but every student has to `/connect` again.
+
+**Copies are on the same disk as the database.** They help with a bad update, a corrupted file or a mistake, not with the loss of the server. Download them from time to time, running this on your own computer: `scp -r <user>@<server>:study-bot/data/backups .`
+
+**Restoring** (paths and names as used by `deploy.sh`):
+
+```bash
+cd ~/study-bot
+# which copies exist and whether the current key fits them
+docker exec study-bot python backup.py list
+# stop the bot, restore the chosen copy, start the bot
+docker stop study-bot
+docker run --rm --network none -v "$PWD/data:/app/data" \
+  -v "$PWD/secrets/secret_key:/run/secrets/secret_key:ro" \
+  study-bot python backup.py restore bot-20261222T030000Z-daily.db
+docker start study-bot
+```
+
+If the container does not start and `docker exec` fails, run `list` through the same `docker run` command. If the copy came from another machine, put it in `data/backups` first and run `chown -R 10001:10001 data`.
+
+- Everything after the copy was made is lost: new students, tokens and settings. Students who used `/disconnect` after that moment come back, so ask them to disconnect again.
+- If the key does not fit the copy, the restore stops and changes nothing. Put the old key back, or add `--force` to restore without working tokens.
+- After `rotate-key.sh` the older copies only fit the old key. Delete them, especially if the key was replaced because it leaked.
 
 ## Commands
 

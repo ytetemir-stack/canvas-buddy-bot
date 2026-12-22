@@ -70,3 +70,8 @@ done
 docker logs --since 2m --tail 5 "$NAME" 2>&1 | grep -viE "token|key|secret" || true
 echo "✅ Ключ заменён. Бэкап старой базы и ключа: $BK"
 echo "   Проверьте бота в Telegram, затем удалите бэкап (в нём старый ключ): rm -rf $BK"
+if ls "$APP"/data/backups/bot-*.db >/dev/null 2>&1; then
+  echo "⚠️ Копии базы в $APP/data/backups зашифрованы СТАРЫМ ключом: к новому они не подходят, а если старый"
+  echo "   ключ утёк, то и опасны. Удалите их: rm -f $APP/data/backups/bot-*.db"
+  echo "   Новую копию бот сделает сам в течение часа."
+fi

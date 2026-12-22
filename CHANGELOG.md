@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Database backups.** The bot copies `bot.db` to `data/backups` every day, and `deploy.sh` does it right before replacing the container (the update is cancelled if the copy fails). Copies are integrity-checked, rotated and deleted after 30 days. `python backup.py list` and `restore` show and restore them; the README has step-by-step instructions. Previously `deploy.sh` saved only the code.
+- `/stats` shows the time of the latest copy, and admins get a message if the daily copy fails.
+
+### Changed
+- `/privacy` and `/disconnect` say that backups may keep a student's data for up to 30 days.
+- `rotate-key.sh` reminds you to delete copies encrypted with the old key.
+
 ## v1.3.3 (2026-12-11)
 
 ### Changed
