@@ -2,7 +2,8 @@
 # Обновление Canvas Buddy на сервере. Запускается из GitHub Actions после того, как новые файлы
 # скопированы в ~/study-bot/.incoming. Делает бэкап, пересобирает образ, пересоздаёт контейнер,
 # проверяет, что бот поднялся, а если нет — откатывает на прошлую версию.
-# data/ не трогает. Из .env один раз переносит SECRET_KEY в отдельный файл $APP/secrets/secret_key
+# Базу data/bot.db не меняет, но перед заменой контейнера сохраняет её копию в data/backups (см. backup.py).
+# Если копию сделать не удалось, обновление отменяется, старый бот продолжает работать. Из .env один раз переносит SECRET_KEY в отдельный файл $APP/secrets/secret_key
 # (права только у пользователя бота), который монтируется в контейнер как /run/secrets/secret_key.
 set -euo pipefail
 
@@ -59,6 +60,14 @@ move_secret() {
   [ -z "$copies" ] || { echo "⚠️ Ключ ещё лежит в старых копиях .env, удалите их:"; echo "$copies"; }
 }
 
+# Копия базы через SQLite backup API: старый бот в это время ещё работает, простой cp мог бы её испортить
+backup_db() {
+  [ -f "$APP/data/bot.db" ] || { echo "Базы ещё нет, копировать нечего"; return 0; }
+  # shellcheck disable=SC2086
+  docker run --rm --network none $LIMITS -v "$APP/data:/app/data" --entrypoint python "$IMAGE:latest" \
+    backup.py create --kind deploy
+}
+
 run() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   local extra=""
@@ -87,6 +96,7 @@ rollback() {
   (cd "$BK" && cp -a ./* "$APP"/)
   # старый образ работал от root — без ограничений на пользователя
   if docker image inspect "$IMAGE:prev" >/dev/null 2>&1; then LIMITS="--memory 512m --cpus 1"; run "$IMAGE:prev" legacy; fi
+  echo "База не откатывалась. Копия, сделанная перед обновлением, лежит в $APP/data/backups"
   exit 1
 }
 
@@ -96,6 +106,12 @@ cd "$APP"
 mkdir -p "$APP/data" && chown -R "$BOT_UID:$BOT_UID" "$APP/data" && chmod 700 "$APP/data"
 chmod 600 "$APP/.env" 2>/dev/null || true
 docker build -q -t "$IMAGE:latest" . || rollback
+if ! backup_db; then
+  echo "❌ Копия базы не сделана, обновление отменено. Старый бот работает как раньше."
+  (cd "$BK" && cp -a ./* "$APP"/) || true
+  docker tag "$IMAGE:prev" "$IMAGE:latest" 2>/dev/null || true
+  exit 1
+fi
 move_secret
 run "$IMAGE:latest" || rollback
 healthy || rollback

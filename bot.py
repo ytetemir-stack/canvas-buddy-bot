@@ -19,6 +19,7 @@ from telegram.error import BadRequest, Forbidden
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import academic
+import backup
 import canvas
 import db
 import exams
@@ -727,6 +728,24 @@ async def fast_loop(app: Application) -> None:
         await asyncio.sleep(REMIND_EVERY * 60)
 
 
+async def backup_loop(app: Application) -> None:
+    """Раз в час: если ежедневной копии базы нет или ей больше суток, сделать новую. Сбой — сообщение админам."""
+    warned: datetime | None = None
+    while True:
+        try:
+            if backup.daily_due():
+                path = await asyncio.to_thread(backup.create, "daily")
+                log.info("Копия базы: %s", path.name)
+                warned = None
+        except Exception as e:
+            log.exception("Копия базы не сделана")
+            now = datetime.now(UTC)
+            if warned is None or now - warned >= timedelta(days=1):  # не чаще раза в сутки
+                warned = now
+                await notify_admins(app.bot, f"⚠️ Не получилось сделать копию базы: {esc(e)}")
+        await asyncio.sleep(3600)
+
+
 # ================================================================ сколько нужно набрать
 
 def need_calc(groups: list[dict], weighted: bool) -> dict:
@@ -1328,7 +1347,9 @@ PRIVACY = f"""<b>🔐 Конфиденциальность</b>
 Токен даёт доступ только к вашим собственным курсам. Совет: при создании токена в Canvas поставьте срок действия до конца семестра.
 
 <b>Как всё удалить:</b> /disconnect стирает токен и данные об оценках. А сам токен можно в любой момент удалить в Canvas: \
-Аккаунт → Настройки → Утверждённые интеграции. После этого у бота сразу пропадёт доступ.
+Аккаунт → Настройки → Утверждённые интеграции. После этого у бота сразу пропадёт доступ. \
+В резервных копиях базы, которые нужны на случай поломки, ваши данные (токен в зашифрованном виде) могут оставаться \
+до {backup.MAX_AGE_DAYS} дней, потом копии удаляются.
 
 Код бота открыт: github.com/ytetemir-stack/canvas-buddy-bot"""
 
@@ -1425,6 +1446,7 @@ async def cmd_disconnect(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data.pop(k, None)
     await update.message.reply_text(
         "Готово: токен и данные о ваших оценках удалены из бота. "
+        f"В резервных копиях они могут оставаться до {backup.MAX_AGE_DAYS} дней (токен зашифрован). "
         f"Сам токен можно удалить и в Canvas: {CANVAS_PROFILE_URL}\nПодключиться снова: /connect")
 
 
@@ -1664,6 +1686,8 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
              f"Вопросов к ИИ сегодня: {ai_today} (лимит {DAILY_AI_LIMIT or '∞'}/чел.)\n", "<b>Самые активные (всего вопросов):</b>"]
     lines += [f"• <code>{u['tg_id']}</code> @{esc(u.get('tg_name'))} {esc(u.get('canvas_name') or '')} — {u.get('ai_total') or 0}"
               + (" ⛔" if u.get("blocked") else "") for u in top]
+    last = backup.last_time()
+    lines.append(f"\nПоследняя копия базы: {fmt_when(last) if last else 'ещё нет'}")
     lines.append("\n/block ID — заблокировать, /unblock ID — разблокировать\n/ideas — идеи студентов, /reply ID текст — ответить")
     await send(ctx.bot, update.effective_chat.id, "\n".join(lines))
 
@@ -2243,7 +2267,7 @@ async def post_init(app: Application) -> None:
         log.warning("Описание бота не обновлено: %s", e)
     log.info("Пользователей с подключённым Canvas: %s", len(db.all_connected()))
     app.bot_data["bg"] = [asyncio.create_task(grades_loop(app)), asyncio.create_task(morning_loop(app)),
-                          asyncio.create_task(fast_loop(app))]
+                          asyncio.create_task(fast_loop(app)), asyncio.create_task(backup_loop(app))]
 
 
 async def post_stop(app: Application) -> None:

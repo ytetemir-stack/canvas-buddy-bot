@@ -40,8 +40,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install pytest
-        run: pip install pytest
+      - name: Install dependencies
+        run: pip install pytest -r requirements.txt
       - name: Run tests
         run: python -m pytest -q
 
@@ -65,4 +65,4 @@ jobs:
         run: >-
           docker run --rm --read-only --tmpfs /tmp --entrypoint python
           -e TELEGRAM_BOT_TOKEN=0:ci -e ANTHROPIC_API_KEY=ci -e SECRET_KEY=ci -e DATA_DIR=/tmp
-          ci-image:${{ github.sha }} -c "import academic, canvas, db, exams, gpa, teachers, tutor, bot; print('imports ok')"
+          ci-image:${{ github.sha }} -c "import academic, backup, canvas, db, exams, gpa, teachers, tutor, bot; print('imports ok')"
